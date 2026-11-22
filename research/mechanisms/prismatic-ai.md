@@ -38,11 +38,13 @@ flowchart TB
   bot's own lines and buses, the fleet, line reconciliation and the loan. Old vehicles are renewed
   by the game's own autorenew.
 - **Rail a train can always run** (`rail.nut`). No 90-degree turn anywhere (`Turns90`, because
-  `pf.forbid_90_deg` is on by default). Termini with two platforms joined by a throat with path
-  signals. A line search gets a node budget by its distance (`RAIL_NODES_PER_TILE`), so one that
-  cannot succeed stops instead of trying every tile it can reach. The laid line is walked (`VerifyRailLine`) before a
-  train is bought. The depot stands
-  behind a platform. Platform length and wagons follow demand (`PlatformPlan`).
+  `pf.forbid_90_deg` is on by default), a re-plan of a re-plan included. Termini with two
+  platforms joined by a throat with path signals. A line search gets a node budget by its distance
+  (`RAIL_NODES_PER_TILE`), so one that cannot succeed stops instead of trying every tile it can
+  reach. The laid line is walked for gaps (`VerifyRailLine`) and for 90-degree turns
+  (`RailLineTurns90`) before a train is bought. The depot stands behind a platform, else beside
+  the line where neither way out turns 90 degrees. Platform length and wagons follow demand
+  (`PlatformPlan`).
 - **Lines as desired state** (`lines.nut`). Each line has a slot and logs a record
   (`PrismaticAI: rail line <slot>: label=...|a=...|...|state=...`) when built and every game month.
   The settings `line<N>_trains` and `line<N>_wagons` are targets; the bot clones, resizes, sells, or
@@ -54,7 +56,10 @@ flowchart TB
   (`VerifyRailLine` lays a missing piece again, `RailWalk` follows the track from one station to
   the other, `RepairDepot` joins or rebuilds the depot); a train whose line cannot be repaired is
   sold and the line gets no new train until a monthly walk finds it whole; a line whose trains get
-  lost on a track that does join its stations takes no new train either. A losing vehicle on a
+  lost on a track that does join its stations takes no new train either. The game sends no event
+  for a train that "can't find a path to continue"; one that stands still on the same tile for
+  as long as the game waits before that news (2 x `pf.wait_for_pbs_path` days) takes the same
+  path (`FollowStuck`). A losing vehicle on a
   broken route is sold; on a whole one the fleet's two-year rule and the steward judge it. Once a
   month a vehicle stopped in a depot with no orders gets a line's orders or is sold.
 - **Every build step checks the game's answer.** A step that fails is logged and skipped; the

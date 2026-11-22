@@ -16,7 +16,8 @@
  *   gets lost and earns nothing. The check runs on every tile, the first beyond each throat and the
  *   last into it included, and across a re-plan.
  * - The laid line is walked piece by piece (VerifyRailLine, AIRail.AreTilesConnected) before a
- *   train is bought: a gap becomes a warning with its tile, never a lost train.
+ *   train is bought: a gap becomes a warning with its tile, never a lost train. The walk also
+ *   looks for a 90-degree turn (RailLineTurns90), which AreTilesConnected counts as joined.
  * - The depot stands behind a platform's dead end (trains turn in it and leave inside the signals),
  *   else beside a straight piece of the line, never on a corner.
  * - Platform length and wagons follow from demand (PlatformPlan): the cargo a month, the round
@@ -655,8 +656,15 @@ function PrismaticAI::BridgeType(a, b) {
  * actually laid, or null. A piece the game refuses (a house, a rival's track or a vehicle took the
  * tile since the search, ERR_AREA_NOT_CLEAR) is not the end of the line: from the last laid tile the
  * search runs again around the refused one, the last piece is relaid toward the new route, and the
- * rest follows (at most `replans` times). On seed 31337 a 212-tile coal line was dropped this way. */
-function PrismaticAI::BuildRailAlong(path, a_end, b_end, replans = 2, to_straight = false, from_straight = false) {
+ * rest follows (at most `replans` times). On seed 31337 a 212-tile coal line was dropped this way.
+ * `a_in` is the move that arrived at `a_end` (null: straight out of a platform, path[0] - a_end): a
+ * re-plan from path[0] checks its first corner against it (Turns90). A re-plan inside a re-plan
+ * starts from a laid tile that the track may have entered on a turn, so it passes the move it was
+ * given on. Until 2026-11-22 it passed nothing: the second re-plan of a double track's second track
+ * (OpenTTD seed 930967890, WOOD Pronhattan Forest - Dindinghall Sawmill) took the corner into its
+ * start tile for straight track and laid a 90-degree turn, and every train of the line was lost on
+ * its way back. */
+function PrismaticAI::BuildRailAlong(path, a_end, b_end, replans = 2, to_straight = false, from_straight = false, a_in = null) {
 	local n = path.len();
 	local corners = 0;
 	for (local i = 0; i < n; i++) {
@@ -693,8 +701,9 @@ function PrismaticAI::BuildRailAlong(path, a_end, b_end, replans = 2, to_straigh
 			local avoid = {};
 			avoid[g] <- 1;
 			/* The move that arrived at e, so the new route's first corner is checked against e's
-			 * (Turns90): the old search started as if out of a straight platform. */
-			local from_in = null;
+			 * (Turns90): the old search started as if out of a straight platform. At i == 1, e is
+			 * a_end, entered by a_in. */
+			local from_in = a_in;
 			if (i >= 3) from_in = PrismaticAI.UnitStep(path[i - 3], path[i - 2]);
 			else if (i == 2) from_in = PrismaticAI.UnitStep(a_end, path[0]);
 			/* Re-planning from the throat's own exit tile (f is path[0]) keeps it straight too. */
@@ -703,7 +712,7 @@ function PrismaticAI::BuildRailAlong(path, a_end, b_end, replans = 2, to_straigh
 			/* The piece on f still points at g; it is relaid toward the new route's first step. */
 			AIRail.RemoveRail(e, f, g);
 			AILog.Info("PrismaticAI: re-planned from tile " + f + " around tile " + g + ", " + rest.len() + " tiles to go");
-			local tail = PrismaticAI.BuildRailAlong(rest, e, b_end, replans - 1, to_straight, from_straight && i == 1);
+			local tail = PrismaticAI.BuildRailAlong(rest, e, b_end, replans - 1, to_straight, from_straight && i == 1, from_in);
 			if (tail == null) return null;
 			local laid = path.slice(0, i - 1);
 			laid.extend(tail);
@@ -747,6 +756,26 @@ function PrismaticAI::VerifyRailLine(path, a_end, b_end) {
 	return -1;
 }
 
+/* Walk a laid line as VerifyRailLine does, for the turn no train may take: two corners in a row
+ * turning the same way (Turns90, the game's pf.forbid_90_deg). `a_in` is the move that arrived at
+ * `a_end` (null: straight, as out of a platform). AIRail.AreTilesConnected sees two such corners as
+ * joined, so a line holding one passed VerifyRailLine and RailWalk, and its trains were lost on a
+ * track that joins both stations. Returns -1, else the tile of the second corner. */
+function PrismaticAI::RailLineTurns90(path, a_end, b_end, a_in = null) {
+	local n = path.len();
+	if (n == 0) return -1;
+	local tiles = [a_end];
+	tiles.extend(path);
+	tiles.push(b_end);
+	local before = (a_in != null) ? a_in : PrismaticAI.UnitStep(a_end, path[0]);
+	for (local k = 1; k + 1 < tiles.len(); k++) {
+		local in_dir = PrismaticAI.UnitStep(tiles[k - 1], tiles[k]), out_dir = PrismaticAI.UnitStep(tiles[k], tiles[k + 1]);
+		if (PrismaticAI.Turns90(before, in_dir, out_dir)) return tiles[k];
+		before = in_dir;
+	}
+	return -1;
+}
+
 /* A depot behind the dead end of one of a station's platforms (`st.backs`, [depot tile, platform
  * tile] pairs from BuildRailStationAt): trains reach it through their own platform, turn in it, and
  * leave inside the station's signals, so a depot never lets a train onto the single track past
@@ -765,15 +794,27 @@ function PrismaticAI::BuildRailDepotBehind(st) {
 
 /* A depot beside the line near its start, joined to the line both ways, only where the line runs
  * straight: on a corner the two joining pieces meet the line's own corner at 90 degrees, and with
- * forbid_90_deg a train leaving the depot could take neither way. Returns its tile or null. */
+ * forbid_90_deg a train leaving the depot could take neither way. Nor beside a straight piece next
+ * to a corner that turns back toward the depot's side: the joining corner and that one are two
+ * corners turning one way (Turns90), and a train leaving the depot that way is lost. On OpenTTD seed
+ * 930967890 (WOOD Hartburg Forest - Pronhattan Sawmill, 2026-11-22) the only way from such a depot
+ * to the line's first station was that turn: every train bought there was lost in the depot.
+ * `path` is the track trains leave the depot on: on a double track, the one toward the source
+ * (track B), since a train leaving onto track A could reach its first station only past the far
+ * one. Returns its tile or null. */
 function PrismaticAI::BuildRailDepotBeside(path) {
 	local map_w = AIMap.GetMapSizeX();
-	for (local k = 1; k < min(path.len() - 1, 12); k++) {
+	for (local k = 2; k < min(path.len() - 2, 12); k++) {
 		local p = path[k];
-		if (AIMap.DistanceManhattan(path[k - 1], p) != 1 || AIMap.DistanceManhattan(p, path[k + 1]) != 1) continue;
+		local run = true;
+		for (local j = k - 2; j < k + 2; j++) if (AIMap.DistanceManhattan(path[j], path[j + 1]) != 1) run = false;
+		if (!run) continue; /* a bridge or tunnel head near */
 		if (p - path[k - 1] != path[k + 1] - p) continue; /* not straight here */
 		foreach (cand in [p - 1, p + 1, p - map_w, p + map_w]) {
 			if (cand == path[k - 1] || cand == path[k + 1] || PrismaticAI.RailStepCost(cand) < 0) continue;
+			local d = p - cand;
+			if (PrismaticAI.Turns90(d, path[k + 1] - p, path[k + 2] - path[k + 1]) ||
+					PrismaticAI.Turns90(d, path[k - 1] - p, path[k - 2] - path[k - 1])) continue;
 			if (!AIRail.BuildRailDepot(cand, p)) continue;
 			if (AIRail.BuildRail(cand, p, path[k + 1]) && AIRail.BuildRail(cand, p, path[k - 1])) {
 				AILog.Info("PrismaticAI: built rail depot at tile " + cand);
@@ -783,6 +824,23 @@ function PrismaticAI::BuildRailDepotBeside(path) {
 		}
 	}
 	return null;
+}
+
+/* Whether a way out of `depot` onto the line beside it is a 90-degree turn: a joining corner on the
+ * depot's front tile leads onto a tile whose only piece onward turns back toward the depot's side
+ * (Turns90). A train whose station lies that way is lost in the depot. Depots built beside the line
+ * before 2026-11-22 (BuildRailDepotBeside) could stand so. */
+function PrismaticAI::DepotExitTurns90(depot) {
+	if (!AIRail.IsRailDepotTile(depot)) return false;
+	local front = AIRail.GetRailDepotFrontTile(depot);
+	local d = front - depot, side = (d == 1 || d == -1) ? AIMap.GetMapSizeX() : 1;
+	foreach (q in [front + side, front - side]) {
+		if (!AIRail.AreTilesConnected(depot, front, q)) continue;
+		local on = q - front;
+		if (AIRail.AreTilesConnected(front, q, q - d) && !AIRail.AreTilesConnected(front, q, q + on) &&
+				!AIRail.AreTilesConnected(front, q, q + d)) return true;
+	}
+	return false;
 }
 
 /* Removes what a station record built: its own platforms (AIRail.RemoveRailStationTileRectangle,
@@ -819,6 +877,7 @@ function PrismaticAI::BuildRailLineAndTrain(sa, sb, len, cargo, wagons, first_fl
 	local laid = PrismaticAI.BuildRailAlong(path, sa.end, sb.end, 2, throat_b, throat_a);
 	if (laid == null) return 0;
 	local broken = PrismaticAI.VerifyRailLine(laid, sa.end, sb.end);
+	if (broken == -1) broken = PrismaticAI.RailLineTurns90(laid, sa.end, sb.end);
 	if (broken != -1) {
 		AILog.Warning("PrismaticAI: rail line " + label + " is broken at tile " + broken + "; no train on a line it cannot run");
 		return 0;
@@ -960,6 +1019,7 @@ function PrismaticAI::BuildDoubleRailLineAndTrain(sa, sb, len, cargo, first_flag
 	local cost_a = acc_a.GetCosts();
 	if (laid == null) return 0;
 	local broken = PrismaticAI.VerifyRailLine(laid, sa.end, sb.end);
+	if (broken == -1) broken = PrismaticAI.RailLineTurns90(laid, sa.end, sb.end);
 	if (broken == -1) broken = PrismaticAI.VerifyJunction(da, false);
 	if (broken == -1) broken = PrismaticAI.VerifyJunction(db, false);
 	if (broken != -1) {
@@ -982,13 +1042,18 @@ function PrismaticAI::BuildDoubleRailLineAndTrain(sa, sb, len, cargo, first_flag
 	/* Track B runs beside track A: where it is found, its search took 0.88 to 1.09 times track A's
 	 * nodes (the fitness match above, four double lines), so twice that is its budget. */
 	local path2 = afford_b ? PrismaticAI.FindRailPath(da.b2, db.b2, da.s1, db.s1, taken, da.lane, true, true, 2 * nodes_a) : null;
-	if (path2 != null) laid2 = PrismaticAI.BuildRailAlong(path2, da.s1, db.s1, 2, true, true);
+	/* Track B leaves the junction by a corner: the move into S1 is `lane`, not straight. */
+	if (path2 != null) laid2 = PrismaticAI.BuildRailAlong(path2, da.s1, db.s1, 2, true, true, da.lane);
 	if (laid2 != null) {
 		broken = PrismaticAI.VerifyRailLine(laid2, da.s1, db.s1);
+		if (broken == -1) broken = PrismaticAI.RailLineTurns90(laid2, da.s1, db.s1, da.lane);
 		if (broken == -1) broken = PrismaticAI.VerifyJunction(da, true);
 		if (broken == -1) broken = PrismaticAI.VerifyJunction(db, true);
 		if (broken != -1) {
-			AILog.Warning("PrismaticAI: second track of " + label + " is broken at tile " + broken);
+			/* Its track goes again (lines.nut ClearPath): no train runs on it, and it would cost
+			 * maintenance for good. */
+			local cleared = PrismaticAI.ClearPath(laid2);
+			AILog.Warning("PrismaticAI: second track of " + label + " is broken at tile " + broken + "; its " + cleared + " tiles of track removed");
 			laid2 = null;
 		}
 	}
@@ -1012,7 +1077,8 @@ function PrismaticAI::BuildDoubleRailLineAndTrain(sa, sb, len, cargo, first_flag
 	AILog.Info("PrismaticAI: rail line " + label + " done, " + laid.len() + " tiles");
 	local depot = PrismaticAI.BuildRailDepotBehind(sa);
 	if (depot == null) depot = PrismaticAI.BuildRailDepotBehind(sb);
-	if (depot == null) depot = PrismaticAI.BuildRailDepotBeside(laid);
+	/* Beside track B, whose trains run toward the source (BuildRailDepotBeside). */
+	if (depot == null) depot = PrismaticAI.BuildRailDepotBeside(laid2 != null ? laid2 : laid);
 	if (depot == null) { AILog.Warning("PrismaticAI: no rail depot behind a platform or beside the line"); return 0; }
 	/* wagons 0: every train as long as the platform. */
 	local line = {a = sa.tile, b = sb.tile, depot = depot, cargo = cargo, wagons = 0, flags = first_flags,

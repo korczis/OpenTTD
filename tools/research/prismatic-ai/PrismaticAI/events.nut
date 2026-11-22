@@ -35,7 +35,12 @@
  * "PrismaticAI: no orders: ...", so the panel's ai.log in DuckDB holds the reason.
  *
  * The game raises no event for a train that "can't find a path to continue" (train_cmd.cpp
- * TrainStuck): it waits for a path reservation out of a station or depot and is not lost.
+ * TrainStuck): it waits for a path reservation at a signal, out of a station or out of a depot,
+ * and is not lost. FollowStuck finds it from what a script can read instead: a train of a line,
+ * running (not loading, not stopped, not broken down) at speed 0 on the same tile at every look
+ * for as long as the game waits before its news (2 x pf.wait_for_pbs_path days, 60 by default).
+ * It then takes the lost train's path (OnVehicleLost): the line is checked and repaired, two such
+ * trains of one line stop new trains there, and one that reaches no station is sold.
  */
 
 /* Days a lost vehicle has to reach a station of its orders before it is sold. */
@@ -49,6 +54,13 @@ const PREVIEWS_KEPT = 16;
 
 /* The previews AcceptPreviews (modernize.nut) has not taken yet. */
 PENDING_PREVIEWS <- [];
+
+/* Looks at a standing train before it counts as stuck: a heartbeat can take months while the bot
+ * builds, so two looks alone could fall on two waits at the same signal. */
+const STUCK_LOOKS = 3;
+/* Train id -> {since (date first seen standing there), tile, looks} for the trains FollowStuck saw
+ * standing at their last look. Not saved: after a load the watch starts again. */
+STUCK_SEEN <- {};
 
 /* One pass over the event queue (see the head of this file). */
 function PrismaticAI::HandleEvents(b) {
@@ -71,6 +83,35 @@ function PrismaticAI::HandleEvents(b) {
 	foreach (v, _ in lost) this.OnVehicleLost(v, checked);
 	foreach (v, _ in losing) if (!lost.rawin(v)) this.OnVehicleUnprofitable(v, checked);
 	this.FollowLost();
+	this.FollowStuck(lost, checked);
+}
+
+/* Trains that "can't find a path to continue" (see the head of this file): each one standing still
+ * long enough is checked as a lost train, once per wait. `lost` holds the trains whose event this
+ * pass already handled. */
+function PrismaticAI::FollowStuck(lost, checked) {
+	local wait = AIGameSettings.IsValid("pf.wait_for_pbs_path") ? AIGameSettings.GetValue("pf.wait_for_pbs_path") : 30;
+	local days = 2 * max(1, wait), now = AIDate.GetCurrentDate(), seen = {};
+	foreach (i, line in RAIL_LINES) {
+		if (line.closed) continue;
+		foreach (v in PrismaticAI.TrainsOf(line)) {
+			if (this.selling.rawin(v) || this.resizing.rawin(v) || lost.rawin(v)) continue;
+			if (AIVehicle.GetState(v) != AIVehicle.VS_RUNNING || AIVehicle.GetCurrentSpeed(v) > 0) continue;
+			local tile = AIVehicle.GetLocation(v);
+			local w = STUCK_SEEN.rawin(v) ? STUCK_SEEN[v] : null;
+			if (w == null || w.tile != tile) w = {since = now, tile = tile, looks = 0};
+			w.looks++;
+			seen[v] <- w;
+			if (w.looks < STUCK_LOOKS || now - w.since < days) continue;
+			AILog.Info("PrismaticAI: stuck: train vehicle " + v + " (unit " + AIVehicle.GetUnitNumber(v) + ") of " + PrismaticAI.LineName(i) +
+				" has stood at tile " + tile + " for " + (now - w.since) + " days without a path (the game's \"can't find a path to continue\"); checked as a lost train");
+			/* The next check of this train comes a whole wait later. */
+			w.since = now;
+			w.looks = 0;
+			this.OnVehicleLost(v, checked, true);
+		}
+	}
+	STUCK_SEEN = seen;
 }
 
 /* Send `v` to its depot to be sold there (ManageFleet sells it once it stands in the depot), and
@@ -168,9 +209,11 @@ function PrismaticAI::RailWalk(from_tile, to_tile, loco = -1) {
 	return out;
 }
 
-/* Whether `depot` is our rail depot and a piece on its front tile leads out of it. */
+/* Whether `depot` is our rail depot and a piece on its front tile leads out of it, and no way out
+ * is a 90-degree turn (rail.nut DepotExitTurns90): every train bought in such a depot is lost. */
 function PrismaticAI::DepotJoined(depot) {
 	if (depot < 0 || !AIRail.IsRailDepotTile(depot) || !AICompany.IsMine(AITile.GetOwner(depot))) return false;
+	if (PrismaticAI.DepotExitTurns90(depot)) return false;
 	local front = AIRail.GetRailDepotFrontTile(depot);
 	local d = front - depot, side = (d == 1 || d == -1) ? AIMap.GetMapSizeX() : 1;
 	foreach (n in [front + d, front + side, front - side]) if (AIRail.AreTilesConnected(depot, front, n)) return true;
@@ -201,7 +244,9 @@ function PrismaticAI::RepairDepot(i, line) {
 	}
 	local depot = null;
 	foreach (st in line.stations) if (depot == null) depot = PrismaticAI.BuildRailDepotBehind(st);
-	if (depot == null && line.path.len() > 2) depot = PrismaticAI.BuildRailDepotBeside(line.path);
+	/* Beside a double track's second track, whose trains run toward the first station. */
+	local beside = ("path2" in line) ? line.path2 : line.path;
+	if (depot == null && beside.len() > 2) depot = PrismaticAI.BuildRailDepotBeside(beside);
 	if (depot == null && line.stations.len() == 0) {
 		local taken = {};
 		foreach (other in RAIL_LINES) if (other != line) taken[other.depot] <- true;
@@ -210,7 +255,7 @@ function PrismaticAI::RepairDepot(i, line) {
 	}
 	if (depot == null) {
 		AILog.Warning("PrismaticAI: lost: " + PrismaticAI.LineName(i) + ": depot at tile " + old +
-			" is gone or cut off and no new one could be placed: " + AIError.GetLastErrorString());
+			" is gone, cut off or left by a 90-degree turn, and no new one could be placed: " + AIError.GetLastErrorString());
 		return false;
 	}
 	line.depot = depot;
@@ -226,13 +271,21 @@ function PrismaticAI::CheckLine(i, line, loco) {
 		if (!AIRail.IsRailStationTile(tile) || !AIStation.IsValidStation(AIStation.GetStationID(tile))) return "its station at tile " + tile + " is gone";
 	}
 	local s = line.stations;
+	/* Where the game allows the turn (pf.forbid_90_deg off), a train takes it. */
+	local no90 = !AIGameSettings.IsValid("pf.forbid_90_deg") || AIGameSettings.GetValue("pf.forbid_90_deg") != 0;
 	if (line.path.len() > 0 && s.len() == 2 && ("end" in s[0]) && ("end" in s[1])) {
 		local cut = PrismaticAI.VerifyRailLine(line.path, s[0].end, s[1].end);
 		if (cut != -1) return "its track is cut at tile " + cut + " and the piece could not be laid again (" + AIError.GetLastErrorString() + ")";
+		/* A 90-degree turn is joined track to RailWalk, and a dead end to every train (rail.nut
+		 * RailLineTurns90); a line built before 2026-11-22 may hold one. */
+		local turn = no90 ? PrismaticAI.RailLineTurns90(line.path, s[0].end, s[1].end) : -1;
+		if (turn != -1) return "its track turns 90 degrees at tile " + turn + ", which no train may take (pf.forbid_90_deg)";
 	}
 	if (("path2" in line) && line.path2.len() > 0 && s.len() == 2 && ("dbl" in s[0]) && ("dbl" in s[1])) {
 		local cut = PrismaticAI.VerifyRailLine(line.path2, s[0].dbl.s1, s[1].dbl.s1);
 		if (cut != -1) return "its second track is cut at tile " + cut + " and the piece could not be laid again (" + AIError.GetLastErrorString() + ")";
+		local turn = no90 ? PrismaticAI.RailLineTurns90(line.path2, s[0].dbl.s1, s[1].dbl.s1, s[0].dbl.lane) : -1;
+		if (turn != -1) return "its second track turns 90 degrees at tile " + turn + ", which no train may take (pf.forbid_90_deg)";
 	}
 	if (loco == -1) loco = PrismaticAI.PickRailEngines(line.railtype, line.cargo).loco;
 	local walk = PrismaticAI.RailWalk(line.a, line.b, loco);
@@ -290,8 +343,8 @@ function PrismaticAI::SellOrPark(v, i, msg) {
 	AILog.Warning(msg + " - but no depot can be reached, so it stands stopped until the line is whole again");
 }
 
-/* ET_VEHICLE_LOST for `v` (see the head of this file). */
-function PrismaticAI::OnVehicleLost(v, checked) {
+/* ET_VEHICLE_LOST for `v` (see the head of this file); `stuck`: FollowStuck found it standing. */
+function PrismaticAI::OnVehicleLost(v, checked, stuck = false) {
 	if (!AIVehicle.IsValidVehicle(v)) return;
 	local type = AIVehicle.GetVehicleType(v), where = AIVehicle.GetLocation(v);
 	local what = "vehicle " + v + " (unit " + AIVehicle.GetUnitNumber(v) + ")";
@@ -330,8 +383,10 @@ function PrismaticAI::OnVehicleLost(v, checked) {
 			}
 		}
 		this.lost[v] <- AIDate.GetCurrentDate();
-		/* On a double track a train turned around would face the back of a one-way signal. */
-		local turned = !("path2" in line) && AIVehicle.ReverseVehicle(v);
+		/* On a double track a train turned around would face the back of a one-way signal. A stuck
+		 * train waits for a free path ahead, and the game turns it itself where that is allowed
+		 * (pf.reverse_at_signals). */
+		local turned = !stuck && !("path2" in line) && AIVehicle.ReverseVehicle(v);
 		AILog.Info("PrismaticAI: lost: train " + what + " of " + PrismaticAI.LineName(i) + " at tile " + where + ": the line is whole" +
 			(turned ? "; turned it around" : "") + "; sold if it reaches no station within " + LOST_SELL_DAYS + " days");
 		return;
