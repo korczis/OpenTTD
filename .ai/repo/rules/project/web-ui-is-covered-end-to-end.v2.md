@@ -70,6 +70,15 @@ each page's own copy of `api()` swallowed it (ADR 0038).
 `tools/research/e2e-coverage` prints the live table of pages and the checks that cover them; the
 crawl's `--json` report lists every control pattern and its verdict.
 
+The crawl reaches preconditions itself: a disabled control waits for later rounds, then for a
+precondition phase that presses every control already driven again (Step before Over, a query
+before its chart's axes, a search before its rows). A control nothing enables is UNREACHED, which
+fails, unless the page shows the person why it cannot be used either (a select with one option, or
+`data-unavailable="<reason>"` with that reason on the screen): that is BLOCKED, listed with its
+reason and not counted as driven. The crawl refuses a stack that is not alone: its hub, its
+discovery registry and its store directory may see only that stack (`PRISMATIC_MCP_REGISTRY` and
+`PRISMATIC_STORE_DIR` set to empty scratch directories).
+
 # Failure behaviour
 
 Any of these fails the gate and blocks the change:

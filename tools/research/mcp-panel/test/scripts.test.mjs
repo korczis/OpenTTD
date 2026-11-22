@@ -115,11 +115,13 @@ test('the shared memory renders as escaped rows with revision, writer and age', 
 });
 
 test('the debug controls follow the session, and its scope and stack render escaped', async () => {
-  const { debugControls, varRows, stackItems } = await import('../static/scripts.js');
-  assert.deepEqual(debugControls(''), { start: true, continue: false, step: false, over: false, out: false, stop: false });
+  const { debugControls, entryBreakpoints, varRows, stackItems } = await import('../static/scripts.js');
+  assert.deepEqual(debugControls(''), { start: true, continue: false, step: true, over: false, out: false, stop: false }, 'Step starts a session paused at its first line');
   assert.deepEqual(debugControls('paused'), { start: false, continue: true, step: true, over: true, out: true, stop: true });
   assert.deepEqual(debugControls('running'), { start: false, continue: false, step: false, over: false, out: false, stop: true });
   assert.equal(debugControls('finished').start, true);
+  assert.equal(debugControls('finished').step, true);
+  assert.deepEqual(entryBreakpoints('a\nb\nc'), [1, 2, 3], 'every line, so the first statement reached pauses');
   const rows = varRows([{ name: 'x', type: 'i64', value: '1' }, { name: 'x', type: 'i64', value: '2' }, { name: 'k', type: 'string', value: '<i>', constant: true }]);
   assert.equal((rows.match(/<tr/g) || []).length, 2, 'a shadowed name shows once, its latest value');
   assert.match(rows, />2</);

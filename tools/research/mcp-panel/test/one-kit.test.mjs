@@ -39,7 +39,7 @@ test('a page talks to its server only through the kit', () => {
 
 test('the kit is published before any page script and shows what fails', async () => {
   const { KIT: kit } = (await import('node:module')).createRequire(import.meta.url)('../static/shell.js');
-  assert.deepEqual(Object.keys(kit).sort(), ['$', 'api', 'esc', 'image', 'liveImage', 'notify']);
+  assert.deepEqual(Object.keys(kit).sort(), ['$', 'api', 'beacon', 'esc', 'image', 'liveImage', 'notify']);
   for (const f of htmls) {
     const html = fs.readFileSync(path.join(dir, f), 'utf8');
     // Vendor libraries may come first; of the page's own scripts (/static/, or inline), the shell is first.
@@ -84,4 +84,36 @@ test('the kit is published before any page script and shows what fails', async (
   } finally {
     globalThis.fetch = prev.fetch; globalThis.document = prev.document;
   }
+});
+
+test('the kit beacon sends JSON that outlives the page, and says when the browser has none', async () => {
+  const { KIT: kit } = (await import('node:module')).createRequire(import.meta.url)('../static/shell.js');
+  const had = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const sent = [];
+  try {
+    Object.defineProperty(globalThis, 'navigator', { value: { sendBeacon: (u, b) => { sent.push([u, b]); return true; } }, configurable: true });
+    assert.equal(kit.beacon('/api/rhai/debug/command', { id: 3, command: 'stop' }), true);
+    assert.equal(sent[0][0], '/api/rhai/debug/command');
+    assert.equal(sent[0][1].type, 'application/json');
+    assert.deepEqual(JSON.parse(await sent[0][1].text()), { id: 3, command: 'stop' });
+    Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
+    assert.equal(kit.beacon('/x', {}), false);
+  } finally {
+    if (had) Object.defineProperty(globalThis, 'navigator', had); else delete globalThis.navigator;
+  }
+});
+
+test('the kit keeps at most five toasts, the oldest going first, so every Dismiss stays on the screen', async () => {
+  const { KIT: kit } = (await import('node:module')).createRequire(import.meta.url)('../static/shell.js');
+  const prev = globalThis.document;
+  const box = { children: [], append(c) { c.parent = this; this.children.push(c); }, get firstElementChild() { return this.children[0]; } };
+  globalThis.document = { body: { insertAdjacentHTML() {} }, getElementById: (id) => (id === 'toasts' ? box : null),
+    createElement: () => { const t = { dataset: {}, text: '', setAttribute() {}, set innerHTML(v) { t.text = v; }, querySelector: () => ({}),
+      remove() { t.parent.children.splice(t.parent.children.indexOf(t), 1); } }; return t; } };
+  try {
+    for (let n = 1; n <= 7; n++) kit.notify(`failure ${n}`);
+    assert.equal(box.children.length, 5);
+    assert.match(box.children[0].text, /failure 3/, 'the two oldest went');
+    assert.match(box.children[4].text, /failure 7/);
+  } finally { globalThis.document = prev; }
 });
