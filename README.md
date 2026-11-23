@@ -779,32 +779,20 @@ Everything else is proven on loopback; a remote person joining over the internet
 
 ## Counted from the source
 
-Each number and chart is counted from the tracked files whenever the documents are regenerated
+Each number is counted from the tracked files whenever the documents are regenerated
 (`tools/surfaces/surfaces sync`, declared in [`surfaces.toml`](surfaces.toml)), so it cannot drift
-from the code. The right-hand column says what was counted.
+from the code. The right-hand column says what was counted. The counts that nearly every pull
+request changes (`site_only` in `surfaces.toml`) are counted on the
+[site's overview](https://korczis.github.io/OpenTTD/) when it is built and not committed here,
+where every open branch would write its own number into the same line.
 
 <!-- surfaces:begin facts -->
 | Count | What | Counted from |
 |---|---|---|
 | **146** | [game commands, each an MCP tool an agent can call (`openttd.cmd.*`)](research/mcp-api.md) | `DEF_CMD_TRAIT\(Commands::` in `src/*_cmd.h` |
 | **24** | [live MCP resources (`openttd://…`): map, towns, stations, vehicles, companies, …](research/prismatic-mcp/07-resource-catalog.md) | `^\s*\{"openttd://` in `src/prismatic_mcp/prismatic_mcp_server.cpp` |
-| **46** | [unit test cases for the MCP server (Catch2, `[prismatic_mcp]`)](research/prismatic-mcp/09-testing.md) | `^TEST_CASE\(` in `src/tests/test_prismatic_mcp.cpp` |
 | **80** | [recorded bot-vs-bot duels, each with its JSON and its write-up](tools/research/mcp-duel) | tracked files `research/results/duel-*.json` |
-| **60** | [research tools and checks (`tools/research/*`, shell and Python)](research/tooling.md) | tracked files `tools/research/*` |
 | **13** | [Rust programs: panel, hub, planner, Rhai runner, coverage, …](research/mcp-control.md) | tracked files `tools/research/mcp-rhai/src/bin/*.rs` |
-| **22** | [Rhai scripts that drive a live game (director, narrator, steward, …)](research/mcp-control.md) | tracked files `tools/research/mcp-panel/rhai/*.rhai` |
-| **38** | [architecture decisions (ADRs)](.ai/repo/adrs/README.md) | tracked files `.ai/repo/adrs/0*.md` |
-| **209** | [planned issues, each with its evidence](.ai/repo/project/README.md) | tracked files `.ai/repo/project/issues/*.yaml` |
-| **99** | [knowledge records (curated and candidates)](.ai/repo/knowledge/README.md) | tracked files `.ai/repo/knowledge/*/*.md` |
-<!-- surfaces:end facts -->
-
-<!-- surfaces:begin facts group=tooling as=pie -->
-```mermaid
-pie showData title Counted from the sources: tooling
-    "research tools and checks (tools/research/, shell and Python)" : 60
-    "Rust programs: panel, hub, planner, Rhai runner, coverage, …" : 13
-    "Rhai scripts that drive a live game (director, narrator, steward, …)" : 22
-```
 <!-- surfaces:end facts -->
 
 ## How it compares
