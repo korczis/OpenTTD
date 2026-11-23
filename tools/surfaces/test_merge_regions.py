@@ -132,6 +132,11 @@ class Regions(Hermetic):
         conflicts, text, _ = self.merge(base, ours, theirs, "research/matrix.md")
         self.assertEqual(conflicts, 0)
         self.assertIn("| row | `src/x.cpp:Foo` and `src/y.cpp:Bar`, and `src/z.cpp:Baz@q` |", text)
+        # The other way round: a migrated branch merges an older one that only renumbered.
+        migrated = "| row | `src/x.cpp:Foo` and `src/y.cpp:Bar@baz` |\n" + mid + "| other | a |\n"
+        older = "| row | `src/x.cpp:14:Foo` and `src/y.cpp:9:Bar` |\n" + mid + "| other | b |\n"
+        conflicts, text, _ = self.merge(base, migrated, older, "research/matrix.md")
+        self.assertEqual((conflicts, text), (0, migrated.replace("| a |", "| b |")))
         # A substantive edit of the same row on both sides is still a conflict.
         theirs = "| row | `src/x.cpp:Foo` and `src/y.cpp:Bar@baz`, renamed |\n" + mid + "| other | a |\n"
         conflicts, text, _ = self.merge(base, ours, theirs, "research/matrix.md")

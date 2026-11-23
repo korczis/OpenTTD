@@ -231,13 +231,15 @@ def normal(text: str) -> str:
 
 def full_forms(text: str, ours: str, base: str, theirs: str) -> str:
     """Each merged line in its full form: theirs' where theirs changed that line, else ours'.
-    A line whose normal form no side writes differently stays as it is."""
+    Ours' lines carry no line number (`migrate`), and a theirs' line that still carries one does
+    not replace ours' line-free form of it: an older branch merged into a migrated one keeps the
+    migrated row. A line whose normal form no side writes differently stays as it is."""
     forms: dict[str, str] = {}
     for line in ours.split("\n"):
         forms.setdefault(normal(line), line)
     unchanged = set(base.split("\n"))
     for line in theirs.split("\n"):
-        if line not in unchanged:
+        if line not in unchanged and (normal(line) not in forms or not LEGACY.search(line)):
             forms[normal(line)] = line
     return "\n".join(forms.get(line, line) for line in text.split("\n"))
 
