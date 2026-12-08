@@ -43,6 +43,9 @@ FAKE_CARGO = """#!/usr/bin/env python3
 # A fake `cargo bench`: writes the criterion tree of $FAKE_BENCH_SPEC under $CARGO_TARGET_DIR.
 import json, os, sys
 from pathlib import Path
+if os.environ.get("FAKE_CARGO_CALLED"):
+    with open(os.environ["FAKE_CARGO_CALLED"], "a") as f:
+        print(sys.argv[1], file=f)
 if sys.argv[1] == "fetch":
     # $FAKE_FETCH: cached (default), download (online only), network (unreachable), broken (lock file).
     mode, offline = os.environ.get("FAKE_FETCH", "cached"), "--offline" in sys.argv
@@ -54,6 +57,10 @@ if sys.argv[1] == "fetch":
               "download" if offline and mode != "broken" else mode], file=sys.stderr)
     sys.exit(101)
 assert "--offline" in sys.argv, "the bench runs offline"
+if "--no-run" in sys.argv:
+    sys.exit(int(os.environ.get("FAKE_BUILD_EXIT", "0")))
+import time
+time.sleep(float(os.environ.get("FAKE_BENCH_SLEEP", "0")))
 spec = json.loads(os.environ.get("FAKE_BENCH_SPEC", "[]"))
 target = Path(os.environ["CARGO_TARGET_DIR"])
 for b in spec:
@@ -109,6 +116,10 @@ class Scratch(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, self.env)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # A quiet machine, whatever this one is doing: the load guard has tests of its own.
+        self.load = mock.patch.object(rb.os, "getloadavg", return_value=(0.5, 0.5, 0.5))
+        self.load.start()
+        self.addCleanup(self.load.stop)
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -315,6 +326,246 @@ class Check(Scratch):
         code, _, err = self.main("check", "--record", str(bad))
         self.assertEqual(code, 1)
         self.assertIn("missing required property 'benches'", err)
+
+
+class HostAndBaseline(Scratch):
+    """Where the host name comes from, and what counts as a committed baseline (read from HEAD)."""
+
+    def called(self):
+        marker = self.tmp / "cargo-called"
+        os.environ["FAKE_CARGO_CALLED"] = str(marker)
+        return marker
+
+    def test_the_checkouts_git_config_names_the_host_after_the_flag_and_the_environment(self):
+        git(self.root, "config", "rust-bench.host", "cfg-host")
+        source = []
+        self.assertEqual(rb.host_of("flag", self.root, source)["name"], "flag")
+        self.assertEqual(rb.host_of(None, self.root, source)["name"], "h1")
+        os.environ["RUST_BENCH_HOST"] = "  "
+        self.assertEqual(rb.host_of(None, self.root, source)["name"], "cfg-host", "a blank environment falls through")
+        self.assertEqual(source, ["--host", "RUST_BENCH_HOST", "git config rust-bench.host"])
+        # A linked worktree reads the checkout's own config.
+        wt = self.tmp / "wt"
+        git(self.root, "worktree", "add", "-q", "--detach", str(wt))
+        self.assertEqual(rb.host_name(None, wt), ("cfg-host", "git config rust-bench.host"))
+        git(self.root, "config", "rust-bench.host", " ")
+        with mock.patch.object(rb.socket, "gethostname", return_value="box.local"):
+            self.assertEqual(rb.host_name(None, self.root), ("box", "hostname"), "a blank config falls through")
+            self.assertEqual(rb.host_name(None, self.tmp), ("box", "hostname"), "outside git")
+        with self.assertRaisesRegex(rb.Failure, r"host name 'a b' \(from --host\) is not one label"):
+            rb.host_of("a b", self.root)
+
+    def test_run_refuses_a_host_name_taken_from_the_hostname(self):
+        os.environ["RUST_BENCH_HOST"] = ""
+        marker = self.called()
+        with mock.patch.object(rb.socket, "gethostname", return_value="Someones-Laptop.local"):
+            code, _, err = self.main("run")
+        self.assertEqual(code, 1)
+        self.assertIn("the host name would come from the hostname (Someones-Laptop)", err)
+        self.assertIn("git config rust-bench.host <name>", err)
+        self.assertFalse(marker.exists(), "nothing is built")
+        self.assertEqual(self.records(), [])
+        git(self.root, "config", "rust-bench.host", "named")
+        rec, _ = self.run_once()
+        self.assertEqual(rec["host"]["name"], "named")
+
+    def test_check_without_a_baseline_is_not_run_before_anything_is_built(self):
+        marker = self.called()
+        code, out, _ = self.main("check")
+        self.assertEqual(code, rb.EXIT_NOT_RUN, out)
+        self.assertFalse(marker.exists(), "cargo is never called")
+        self.assertIn("committed hosts: none", out)
+        self.run_once()
+        self.commit_all()
+        marker.unlink()
+        code, out, _ = self.main("check", "--host", "h2")
+        self.assertEqual(code, rb.EXIT_NOT_RUN, out)
+        self.assertIn(f"no committed record of host h2 (macos, {os.cpu_count()} CPUs)", out)
+        self.assertIn(f"committed hosts: h1 (macos, {os.cpu_count()} CPUs)", out)
+        self.assertIn("`git config rust-bench.host <name>`", out)
+        self.assertFalse(marker.exists())
+        code, out, _ = self.main("check")
+        self.assertEqual(code, 0, out)
+        self.assertIn("rust-bench check: host h1 (macos", out)
+        self.assertIn("from RUST_BENCH_HOST", out)
+        self.assertIn("bench", marker.read_text())
+
+    def test_a_staged_record_or_an_edit_in_the_working_tree_is_no_baseline(self):
+        base, _ = self.run_once()
+        self.commit_all()
+        path = self.records()[-1]
+        edited = json.loads(path.read_text())
+        for b in edited["benches"]:
+            b["median"] = b["max"] = 1.0
+        path.write_text(json.dumps(edited))
+        crafted = self.tmp / "crafted.json"
+        crafted.write_text(json.dumps(dict(base, id="bench-99991231T235959-00000000")))
+        code, out, _ = self.main("check", "--record", str(crafted))
+        self.assertEqual(code, 0, out + " (the edit in the working tree would fail it)")
+        git(self.root, "checkout", "--", ".")
+        time.sleep(1.1)
+        os.environ["RUST_BENCH_HOST"] = "h3"
+        self.run_once()
+        git(self.root, "add", rb.RESULTS)
+        code, out, _ = self.main("check")
+        self.assertEqual(code, rb.EXIT_NOT_RUN, "a staged record is not committed")
+
+    def test_a_committed_record_that_does_not_parse_fails_the_check(self):
+        (self.root / rb.RESULTS).mkdir(parents=True)
+        (self.root / rb.RESULTS / "bench-20260101T000000-00000000.json").write_text("{")
+        self.commit_all()
+        code, _, err = self.main("check")
+        self.assertEqual(code, 1)
+        self.assertIn("HEAD:research/results/bench-20260101T000000-00000000.json", err)
+
+    def test_records_without_a_bench_in_common_are_not_run(self):
+        base, _ = self.run_once()
+        self.commit_all()
+        other = dict(base, id="bench-99991231T235959-00000000",
+                     benches=[dict(b, id="other/" + b["name"], group="other") for b in base["benches"]])
+        path = self.tmp / "other.json"
+        path.write_text(json.dumps(other))
+        code, out, _ = self.main("check", "--record", str(path))
+        self.assertEqual(code, rb.EXIT_NOT_RUN, out)
+        self.assertIn("have no bench in common", out)
+        self.assertEqual(out.count("  new "), 3)
+        self.assertEqual(out.count("  missing "), 3)
+
+    def test_check_prints_every_bench_and_out_keeps_the_fresh_record(self):
+        self.run_once()
+        self.commit_all()
+        time.sleep(1.1)
+        os.environ["FAKE_BENCH_SPEC"] = json.dumps(self.slower(2.0, "rhai"))
+        out_file = self.tmp / "keep" / "fresh.json"
+        code, out, _ = self.main("check", "--out", str(out_file))
+        self.assertEqual(code, 1, out)
+        self.assertRegex(out, r"  ok +planner/pipeline +25 ms against +25 ms  x1\.000  \(cutoff 31\.2 ms\)")
+        self.assertRegex(out, r"  regression +rhai/rail_lib_lines +1\.8 µs against +900 ns  x2\.000")
+        self.assertIn("3 compared, worst x2.000 (rhai/rail_lib_lines); 1 regressions", out)
+        kept = rb.load_record(self.root, out_file)
+        self.assertEqual(kept["baseline"]["regressions"][0]["id"], "rhai/rail_lib_lines", "written on a regression too")
+        self.assertEqual(len(self.records()), 1, "nothing under research/results")
+        code, _, err = self.main("check", "--out", str(self.root / rb.RESULTS / "x.json"))
+        self.assertEqual(code, 1)
+        self.assertIn("is a baseline; commit one only through `run`", err)
+        with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()):
+            rb.main(["--root", str(self.root), "check", "--out", "a.json", "--record", "b.json"])
+        self.assertEqual(e.exception.code, 2)
+
+    def test_run_prints_the_comparison_with_its_baseline(self):
+        self.run_once()
+        self.commit_all()
+        time.sleep(1.1)
+        _, out = self.run_once(self.slower(1.1))
+        self.assertIn("against bench-", out)
+        self.assertRegex(out, r"  ok +planner/pipeline +27\.5 ms against +25 ms  x1\.100")
+
+
+class LoadToolchainSubmodule(Scratch):
+    """A busy machine, another compiler and a missing submodule are NOT RUN, never FAIL or PASS."""
+
+    def busy(self, load=100.0):
+        self.load.stop()
+        self.load = mock.patch.object(rb.os, "getloadavg", return_value=(load, load, load))
+        self.load.start()
+
+    def test_a_check_on_a_busy_machine_is_not_run_whatever_it_found(self):
+        self.run_once()
+        self.commit_all()
+        time.sleep(1.1)
+        self.busy()
+        for spec, verdict in ((SPEC, "ok"), (self.slower(2.0), "regression")):
+            os.environ["FAKE_BENCH_SPEC"] = json.dumps(spec)
+            code, out, _ = self.main("check")
+            self.assertEqual(code, rb.EXIT_NOT_RUN, out)
+            self.assertIn(f", load 100.0 on {os.cpu_count()} CPUs", out)
+            self.assertRegex(out, rf"  {verdict} +planner/pipeline")
+            self.assertIn(f"NOT RUN -- the machine was too busy to measure: load 100.0 on {os.cpu_count()} CPUs", out)
+            self.assertIn("the comparison above is not judged", out)
+            self.assertNotIn("REGRESSION ", out)
+        code, out, _ = self.main("check", "--max-load", "0")
+        self.assertEqual(code, 1, "--max-load 0: no limit")
+        self.busy(0.9 * os.cpu_count())
+        self.assertEqual(self.main("check")[0], 1, "below one runnable task per CPU the run is judged")
+
+    def test_run_on_a_busy_machine_writes_no_record(self):
+        self.busy()
+        code, out, _ = self.main("run")
+        self.assertEqual(code, rb.EXIT_NOT_RUN, out)
+        self.assertIn("no record written: a record measured so would loosen the next check", out)
+        self.assertEqual(self.records(), [])
+        code, out, _ = self.main("run", "--max-load", "0")
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"load 100.0 on {os.cpu_count()} CPUs", out)
+
+    def test_the_load_is_the_median_of_samples_taken_while_the_benches_run(self):
+        os.environ["FAKE_BENCH_SLEEP"] = "0.5"
+        self.load.stop()
+        samples = iter([30.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0])
+        self.load = mock.patch.object(rb.os, "getloadavg", side_effect=lambda: (next(samples), 0, 0))
+        self.load.start()
+        with mock.patch.object(rb, "LOAD_EVERY", 0.1):
+            _, load = rb.bench(self.root)
+        self.assertGreater(load, 1.0, "more than the endpoints were sampled")
+        self.assertLess(load, 30.0, "the median, not the peak of the build just before")
+        self.load.stop()
+        self.load = mock.patch.object(rb.os, "getloadavg", side_effect=OSError)
+        self.load.start()
+        os.environ["FAKE_BENCH_SLEEP"] = "0"
+        self.assertIsNone(rb.bench(self.root)[1])
+        self.run_once()
+        self.commit_all()
+        time.sleep(1.1)
+        code, out, _ = self.main("check")
+        self.assertEqual(code, 0, out)
+        self.assertIn("load unknown", out)
+
+    def test_a_failing_build_fails_before_anything_is_measured(self):
+        os.environ["FAKE_BUILD_EXIT"] = "101"
+        code, _, err = self.main("run")
+        self.assertEqual(code, 1)
+        self.assertIn("cargo bench --no-run failed (the build)", err)
+
+    def test_another_toolchain_is_not_compared(self):
+        self.run_once()
+        self.commit_all()
+        time.sleep(1.1)
+        rustc = Path(os.environ["RUSTC"])
+        rustc.write_text(FAKE_RUSTC.replace("1.90.0", "1.91.0"))
+        code, out, _ = self.main("check")
+        self.assertEqual(code, rb.EXIT_NOT_RUN, out)
+        self.assertIn("was built by rustc 1.91.0, the baseline by rustc 1.90.0", out)
+
+    def test_an_uninitialised_submodule_among_the_inputs_is_not_run(self):
+        sub = self.tmp / "sub"
+        sub.mkdir()
+        git(sub, "init", "-q")
+        (sub / "Cargo.toml").write_text("[package]\n")
+        git(sub, "-c", "user.name=t", "-c", "user.email=t@t", "add", ".")
+        git(sub, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "sub")
+        git(self.root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "tools/research/vendor/algoglyph")
+        self.commit_all()
+        git(self.root, "submodule", "deinit", "-q", "-f", "tools/research/vendor/algoglyph")
+        marker = self.tmp / "cargo-called"
+        os.environ["FAKE_CARGO_CALLED"] = str(marker)
+        code, out, _ = self.main("run")
+        self.assertEqual(code, rb.EXIT_NOT_RUN, out)
+        self.assertIn("tools/research/vendor/algoglyph is not checked out (a submodule the benches build)", out)
+        self.assertIn("tools/research/algoglyph-pin install --no-npm", out)
+        self.assertFalse(marker.exists(), "cargo is not called")
+
+
+class Judge(unittest.TestCase):
+    def test_each_bench_gets_its_verdict_and_cutoff(self):
+        b = lambda i, median, mx=0.0: {"id": i, "median": median, "max": mx}
+        base = {"benches": [b("ok", 100, 110), b("spread", 100, 200), b("reg", 100, 110), b("zero", 0, 0), b("gone", 5, 6)]}
+        rec = {"benches": [b("ok", 120), b("spread", 150), b("reg", 130), b("zero", 3), b("added", 7)]}
+        got = {j["id"]: j for j in rb.judge(rec, base, 0.25)}
+        self.assertEqual({i: j["verdict"] for i, j in got.items()},
+                         {"ok": "ok", "spread": "inside spread", "reg": "regression", "zero": "uncompared",
+                          "added": "new", "gone": "missing"})
+        self.assertEqual((got["spread"]["cutoff"], got["reg"]["cutoff"]), (200, 125.0))
+        self.assertEqual(rb.regressions(rec, base, 0.25), [{"id": "reg", "median": 130, "baseline_median": 100, "ratio": 1.3}])
 
 
 class NoiseGuard(unittest.TestCase):

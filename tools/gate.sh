@@ -104,8 +104,11 @@ Usage: $SELF <smoke|change|research|research-free|full> [options]
             rust-bench check, research/rust-bench.md): a median more than
             25% slower and above the baseline's slowest sample fails; no
             such record, no cargo, or uncached dependencies on a host that
-            cannot download them, is NOT RUN, so PARTIAL. Only in this
-            tier: a fresh run takes minutes.
+            cannot download them, is NOT RUN, so PARTIAL. This host's name
+            is RUST_BENCH_HOST, else the checkout's git config
+            rust-bench.host; a run on a machine whose load is above
+            its CPU count is NOT RUN too. Only in this tier: a fresh
+            run takes minutes.
 
   -h, --help   Show this help and exit.
 
@@ -752,8 +755,10 @@ cmd_research() {
 }
 
 # The Rust performance benchmarks against the newest committed record of this host
-# (research/rust-bench.md). 0 PASS, 1 a regression or a failed run, 3 NOT RUN (no record of this
-# host, no cargo, dependencies neither cached nor downloadable), which is PARTIAL here. Only the full tier runs it: change must stay fast.
+# (research/rust-bench.md): the host is named by RUST_BENCH_HOST, else `git config rust-bench.host`.
+# 0 PASS, 1 a regression or a failed run, 3 NOT RUN (no record of this host, decided before
+# anything is built; no cargo; a submodule or dependencies missing; another toolchain; a machine
+# too busy to measure), which is PARTIAL here. Only the full tier runs it: change must stay fast.
 rust_bench_check() {
   local rc=0
   echo "==> tools/research/rust-bench check (median regression above 25% and the baseline's spread, against this host's newest record)"
@@ -780,6 +785,9 @@ cmd_full() {
   cmake --build "$build_dir" -j"$JOBS"
 
   run_ctest "$build_dir" || status=$?
+  # The benches build the AlgoGlyph kernels (a submodule), as the change tier does: installed here
+  # when a fresh worktree lacks them, and its failure stops the tier.
+  algoglyph_pin
   # A failure outranks a PARTIAL: neither may hide the other's worse result.
   rust_bench_check || { rc=$?; [[ "$status" -eq 1 ]] || status=$rc; }
 
