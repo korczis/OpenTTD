@@ -26,6 +26,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "tools" / "research" / "mcp-e2e"
 DUEL = ROOT / "tools" / "research" / "mcp-duel"
+HELPER = ROOT / "tools" / "research" / "lib" / "rhai-helper.sh"
 
 
 def function_source(name):
@@ -146,10 +147,15 @@ class Wiring(unittest.TestCase):
     def test_the_panel_and_every_helper_get_the_run_token_file(self):
         text = SCRIPT.read_text()
         self.assertIn('--run-token-file "$RUN_TOKEN"', text)
-        helpers = re.findall(r'"\$RHAI" --panel "\$URL"([^\n]*)', text)
-        self.assertGreaterEqual(len(helpers), 4, helpers)
-        for line in helpers:
-            self.assertIn('--panel-token-file "$RUN_TOKEN"', line)
+        # The helpers start through tools/research/lib/rhai-helper.sh, which hands each one the
+        # run token file the stack names as RHAI_TOKEN_FILE.
+        helpers = re.findall(r'^\s*rhai_helper (\w+) ', text, re.M)
+        self.assertEqual(sorted(helpers), ["ask_relay", "director", "narrator", "steward"], helpers)
+        self.assertIn('RHAI_TOKEN_FILE="$RUN_TOKEN"', text)
+        lib = HELPER.read_text()
+        runs = re.findall(r'"\$RHAI" --panel "\$url"([^\n]*)', lib)
+        self.assertEqual(len(runs), 1, runs)
+        self.assertIn('${RHAI_TOKEN_FILE:+--panel-token-file "$RHAI_TOKEN_FILE"}', runs[0])
 
     def test_every_post_of_the_stack_carries_its_token_and_clients_run_under_umask_077(self):
         text = SCRIPT.read_text()
