@@ -589,6 +589,8 @@ struct PendingApproval {
 	uint64_t superseded_by = 0;  ///< the newer approval that withdrew this one (state Denied), else 0
 	std::string settled_by;      ///< "deadline keep" / "deadline approve (approver in company N)" when the deadline settled it, else empty
 	bool approver_at_creation = false; ///< a registered approver played the company it names when it was asked (detail::ApproverSeats)
+	std::string plan;            ///< the plan it belongs to (detail::PlanOf): its rows settle all or none; empty for none
+	int company = -1;            ///< the company its arguments name, else -1
 	uint64_t created_tick = 0;
 	uint64_t expiry_tick = 0;
 	ApprovalState state = ApprovalState::Pending;
@@ -599,6 +601,8 @@ struct PendingApproval {
 static int CompanyOf(const PendingApproval &a);
 static std::vector<detail::ApproverSeat> CurrentApproverSeats();
 static bool ChatDecidable(const PendingApproval &a);
+static std::vector<PendingApproval *> PlanRows(PendingApproval &a);
+static bool ApprovePlan(PendingApproval &first, std::string &message, std::string_view via);
 namespace {
 
 /** One change of who approves from where: an approver joined or left a company, or its key was connected twice. */
@@ -694,7 +698,8 @@ std::string UnattendedHold(const PendingApproval &a, std::string_view via)
 /** Whether the verdict's rule decides the approval now: a deny rule always; an allow rule unless it expired or an unattended rule is held. */
 bool RuleDecidesNow(const PendingApproval &a, const Rules::Verdict &v, uint64_t now)
 {
-	if (v.decides == nullptr) return false;
+	/* A row of a plan is decided with its plan, once the plan is quiet (ApplyPlanRules), never alone. */
+	if (v.decides == nullptr || !a.plan.empty()) return false;
 	if (v.decides->effect == Rules::Effect::Deny) return true;
 	return now <= a.expiry_tick && UnattendedHold(a, v.decides->created_via).empty();
 }
@@ -747,7 +752,7 @@ json ResourceApprovals()
 				: a.state == ApprovalState::Denied ? "denied" : "consumed";
 			arr.push_back({{"id", a.id}, {"action", a.tool}, {"tool", a.mcp_tool},
 				{"args", json::parse(a.mcp_args.empty() ? a.canonical_args : a.mcp_args, nullptr, false)},
-				{"state", a.superseded_by != 0 ? "superseded" : st}, {"superseded_by", a.superseded_by}, {"expired", a.state == ApprovalState::Pending && now > a.expiry_tick},
+				{"state", a.superseded_by != 0 ? "superseded" : st}, {"superseded_by", a.superseded_by}, {"plan", a.plan}, {"expired", a.state == ApprovalState::Pending && now > a.expiry_tick},
 				{"created_tick", a.created_tick}, {"expires_tick", a.expiry_tick},
 				{"deadline_tick", detail::DeadlineTick(a.created_tick, _deadline_policy.ticks).value_or(0)},
 				{"approver_at_creation", a.approver_at_creation}, {"settled_by", a.settled_by}});
@@ -755,6 +760,18 @@ json ResourceApprovals()
 				Rules::Verdict v = RuleVerdict(a, json::parse(a.canonical_args, nullptr, false));
 				if (const Rules::Rule *r = v.decides != nullptr ? v.decides : v.blocked; r != nullptr) {
 					arr.back()["matched_rule"] = {{"id", r->id}, {"effect", Rules::EffectName(r->effect)}, {"decides", v.decides == r && RuleDecidesNow(a, v, now)}};
+				}
+				/* A row of a plan is decided with its plan: what the rules say of the whole plan. */
+				if (!a.plan.empty() && !_rules.empty()) {
+					std::vector<PendingApproval *> rows = PlanRows(const_cast<PendingApproval &>(a));
+					std::vector<json> rargs;
+					for (const PendingApproval *r : rows) rargs.push_back(json::parse(r->canonical_args, nullptr, false));
+					std::vector<Rules::Subject> subjects;
+					uint64_t newest = 0;
+					for (size_t i = 0; i < rows.size(); i++) { subjects.push_back(Rules::Subject{rows[i]->mcp_tool, rows[i]->tool, rargs[i]}); newest = std::max(newest, rows[i]->created_tick); }
+					const Rules::PlanVerdict pv = Rules::DecidePlan(_rules, subjects);
+					arr.back()["plan_ruling"] = {{"ruling", Rules::PlanRulingName(pv.ruling)}, {"rule", pv.rule != nullptr ? pv.rule->id : 0},
+						{"rows", rows.size()}, {"quiet", detail::PlanQuiet(newest, now)}};
 				}
 			}
 		}
@@ -825,7 +842,8 @@ json ExecuteApproval(PendingApproval &a, std::string_view via)
  */
 std::optional<json> ApplyRules(PendingApproval &a)
 {
-	if (_rules.empty() || a.state != ApprovalState::Pending) return std::nullopt;
+	/* A row of a plan is never decided alone: ApplyPlanRules decides the plan, once it is quiet. */
+	if (_rules.empty() || a.state != ApprovalState::Pending || !a.plan.empty()) return std::nullopt;
 	json args = json::parse(a.canonical_args, nullptr, false);
 	Rules::Verdict v = RuleVerdict(a, args);
 	if (v.decides == nullptr) return std::nullopt;
@@ -852,6 +870,73 @@ std::optional<json> ApplyRules(PendingApproval &a)
 	json out = ExecuteApproval(a, via);
 	out["rule"] = rule_id;
 	return out;
+}
+
+/**
+ * Let the standing rules decide the plan approval \p a belongs to, whole (Rules::DecidePlan): a deny
+ * rule on any row withdraws every row; an allow rule approves the plan only when it applies to every
+ * row, no row expired and no unattended hold applies, and then through ApprovePlan, which checks every
+ * row again. A plan that rules match only in part waits for the owner. The caller decides when the
+ * plan is complete enough to be decided (detail::PlanQuiet).
+ * @return The answer when a rule decided the plan; nullopt when it still waits.
+ */
+std::optional<json> ApplyPlanRules(PendingApproval &a)
+{
+	if (_rules.empty() || a.state != ApprovalState::Pending || a.plan.empty()) return std::nullopt;
+	std::vector<PendingApproval *> rows = PlanRows(a);
+	std::vector<json> args;
+	args.reserve(rows.size());
+	for (const PendingApproval *r : rows) args.push_back(json::parse(r->canonical_args, nullptr, false));
+	std::vector<Rules::Subject> subjects;
+	for (size_t i = 0; i < rows.size(); i++) subjects.push_back(Rules::Subject{rows[i]->mcp_tool, rows[i]->tool, args[i]});
+	const Rules::PlanVerdict pv = Rules::DecidePlan(_rules, subjects);
+	if (pv.rule == nullptr || pv.ruling == Rules::PlanRuling::Partial) return std::nullopt;
+	Rules::Rule &rule = *std::ranges::find_if(_rules, [&pv](const Rules::Rule &r) { return &r == pv.rule; });
+	const std::string via = fmt::format("{} (made via {})", Rules::Describe(rule), rule.created_via);
+	const std::string plan = a.plan;
+	if (pv.ruling == Rules::PlanRuling::Deny) {
+		rule.hits++;
+		for (PendingApproval *r : rows) { r->state = ApprovalState::Denied; r->settled_by = fmt::format("{} (plan '{}')", via, plan); }
+		Debug(Facility::Net, Severity::Error, "[prismatic-mcp] plan '{}' ({} setting(s)) denied by {}", plan, rows.size(), via);
+		return json{{"status", "denied"}, {"approval_id", a.id}, {"rule", rule.id}, {"plan", plan}, {"rows", rows.size()},
+			{"message", fmt::format("plan '{}' denied whole by the owner's standing {}; nothing was enacted", plan, via)}};
+	}
+	const uint64_t now = (uint64_t)TimerGameTick::counter;
+	for (const PendingApproval *r : rows) {
+		if (now > r->expiry_tick || !UnattendedHold(*r, rule.created_via).empty()) return std::nullopt;
+	}
+	rule.hits++;
+	std::string message;
+	const bool ok = ApprovePlan(a, message, via);
+	json out = {{"status", ok ? "executed" : "rejected"}, {"approval_id", a.id}, {"rule", rule.id}, {"plan", plan}, {"rows", rows.size()}, {"message", message}};
+	if (!ok) out["error"] = message;
+	return out;
+}
+
+/**
+ * Decide every quiet plan a standing rule decides (ApplyPlanRules), once per plan. Main thread,
+ * once a poll. A plan is quiet when its newest row is PLAN_QUIET_TICKS old (detail::PlanQuiet).
+ */
+void SettleQuietPlans()
+{
+	if (_rules.empty()) return;
+	const uint64_t now = (uint64_t)TimerGameTick::counter;
+	std::vector<uint64_t> firsts;
+	for (const auto &a : _approvals) {
+		if (a.state != ApprovalState::Pending || a.plan.empty()) continue;
+		if (std::ranges::any_of(firsts, [&a](uint64_t id) { const PendingApproval *f = FindApproval(id); return f != nullptr && f->plan == a.plan && f->company == a.company; })) continue;
+		firsts.push_back(a.id);
+	}
+	for (uint64_t id : firsts) {
+		PendingApproval *a = FindApproval(id);
+		if (a == nullptr || a->state != ApprovalState::Pending) continue;
+		uint64_t newest = 0;
+		for (const PendingApproval *r : PlanRows(*a)) newest = std::max(newest, r->created_tick);
+		if (!detail::PlanQuiet(newest, now)) continue;
+		if (auto ruled = ApplyPlanRules(*a); ruled.has_value()) {
+			Debug(Facility::Net, Severity::Error, "[prismatic-mcp] quiet plan '{}': {}", (*ruled)["plan"].get<std::string>(), ruled->dump());
+		}
+	}
 }
 
 /** The current wall-clock time, ISO 8601 UTC, for a rule's created_at. */
@@ -1267,8 +1352,26 @@ json HandleToolsCall(const json &id, const json &params)
 		 * the queue is measured: approving the older afterwards would undo the newer for that setting
 		 * (detail::Supersedes). */
 		uint64_t new_id = _next_approval_id;
+		/* A row of a plan that is already settled (approved, denied, superseded, retired at its
+		 * deadline) is refused: it would stand alone as half of a plan. A re-plan files a new plan id. */
+		if (const std::string np = detail::PlanOf(type, aargs); !np.empty()) {
+			const int nc = aargs.is_object() && aargs.contains("company") && aargs["company"].is_number_integer() ? aargs["company"].get<int>() : -1;
+			for (const auto &old : _approvals) {
+				if (old.plan != np || old.company != nc || old.state == ApprovalState::Pending) continue;
+				json out = {{"status", "refused"}, {"error", fmt::format("plan '{}' is already settled (approval #{}{}): a row filed after it would stand alone; file a new plan id", np, old.id, old.settled_by.empty() ? "" : ": " + old.settled_by)}};
+				return RpcResult(id, json{{"content", json::array({{{"type", "text"}, {"text", out.dump()}}})}, {"isError", true}});
+			}
+		}
+		/* Plans (detail::PlanSupersedes): a change outside any plan that touches a setting a pending
+		 * plan holds is refused, so a plan never settles with a row missing. */
+		for (const auto &old : _approvals) {
+			if (old.state != ApprovalState::Pending) continue;
+			if (detail::PlanSupersedes(type, aargs, old.tool, json::parse(old.canonical_args, nullptr, false)) != detail::PlanConflict::Refuse) continue;
+			json out = {{"status", "refused"}, {"error", fmt::format("pending plan '{}' (approval #{}) holds this setting: approve or deny that plan first (prismatic_mcp approve|deny {})", old.plan, old.id, old.id)}};
+			return RpcResult(id, json{{"content", json::array({{{"type", "text"}, {"text", out.dump()}}})}, {"isError", true}});
+		}
 		for (auto &old : _approvals) {
-			if (old.state != ApprovalState::Pending || !detail::Supersedes(type, aargs, old.tool, json::parse(old.canonical_args, nullptr, false))) continue;
+			if (old.state != ApprovalState::Pending || detail::PlanSupersedes(type, aargs, old.tool, json::parse(old.canonical_args, nullptr, false)) != detail::PlanConflict::Withdraw) continue;
 			old.state = ApprovalState::Denied;
 			old.superseded_by = new_id;
 			Debug(Facility::Net, Severity::Error, "[prismatic-mcp] approval #{} superseded by #{} ({})", old.id, new_id, type);
@@ -1282,6 +1385,8 @@ json HandleToolsCall(const json &id, const json &params)
 		pa.mcp_tool = std::string(name);
 		pa.mcp_args = args.dump();
 		pa.created_tick = now;
+		pa.plan = detail::PlanOf(type, aargs);
+		if (aargs.is_object() && aargs.contains("company") && aargs["company"].is_number_integer()) pa.company = aargs["company"].get<int>();
 		/* The deadline's approve stands in only for an approver who played this company when it was asked. */
 		pa.approver_at_creation = detail::ApproverPlays(CurrentApproverSeats(), CompanyOf(pa));
 		/* An action that names its own stale date (ai.set_settings' expires_tick, bound with the args)
@@ -1823,6 +1928,8 @@ void Poll()
 	/* Who could approve from where, recorded as it changes; then an approval nobody answered is
 	 * settled at its deadline, so no requester waits forever. */
 	RecordApproverSeatChanges();
+	/* A standing rule decides a plan once its rows stopped arriving, whole (ApplyPlanRules). */
+	SettleQuietPlans();
 	SettleDueApprovals();
 
 	/* Reap closed connections. */
@@ -2043,9 +2150,37 @@ BulkOutcome AddApprovalRule(Rules::Effect effect, const Rules::Spec &spec)
 	out.rule_id = r.id;
 	out.lines.insert(out.lines.begin(), fmt::format("added {} (via {}{})", Rules::Describe(r), r.created_via, _rules.back().persisted ? ", persisted in " + RulesFile() : ""));
 	Debug(Facility::Net, Severity::Error, "[prismatic-mcp] {}", out.lines.front());
-	/* Every approval already waiting, at once. */
+	/* Every approval already waiting, at once; a plan once, whole, and only when it is quiet. */
+	const uint64_t now = (uint64_t)TimerGameTick::counter;
+	std::vector<std::pair<std::string, int>> plans_seen;
 	for (auto &a : _approvals) {
 		if (a.state != ApprovalState::Pending) continue;
+		if (!a.plan.empty()) {
+			if (std::ranges::find(plans_seen, std::pair{a.plan, a.company}) != plans_seen.end()) continue;
+			plans_seen.emplace_back(a.plan, a.company);
+			uint64_t newest = 0;
+			for (const PendingApproval *r : PlanRows(a)) newest = std::max(newest, r->created_tick);
+			const bool quiet = detail::PlanQuiet(newest, now);
+			auto ruled = quiet ? ApplyPlanRules(a) : std::nullopt;
+			if (!ruled.has_value()) {
+				/* Said when the new rule touches the plan: it waits for the owner, or for its rows to stop arriving. */
+				const bool touches = std::ranges::any_of(PlanRows(a), [&r](const PendingApproval *row) {
+					return Rules::Applies(r, Rules::Subject{row->mcp_tool, row->tool, json::parse(row->canonical_args, nullptr, false)});
+				});
+				if (touches) {
+					out.skipped++;
+					out.skipped_ids.push_back({a.id, quiet ? fmt::format("plan '{}' partly matched: a rule decides a plan only whole", a.plan)
+						: fmt::format("plan '{}' is still being filed: decided once it is quiet", a.plan)});
+					out.lines.push_back(OutcomeLine(a, "skipped: " + out.skipped_ids.back().error));
+				}
+				continue;
+			}
+			const std::string status = (*ruled)["status"].get<std::string>();
+			if (status == "rejected") { out.refused++; out.rejected_ids.push_back({a.id, ruled->value("error", std::string{"the plan was refused"})}); }
+			else { out.decided++; out.decided_ids.push_back(a.id); }
+			out.lines.push_back(OutcomeLine(a, fmt::format("{} plan '{}' ({} setting(s))", status, a.plan, (*ruled)["rows"].get<size_t>())));
+			continue;
+		}
 		Rules::Verdict v = RuleVerdict(a, json::parse(a.canonical_args, nullptr, false));
 		if (v.decides == nullptr || v.decides->id != r.id) {
 			if (v.blocked != nullptr && v.blocked->id == r.id) {
@@ -2141,7 +2276,31 @@ BulkOutcome DecideAll(bool approve, const Rules::Spec &spec)
 	}
 	for (uint64_t id : ids) {
 		PendingApproval *a = FindApproval(id);
-		if (a == nullptr || a->state != ApprovalState::Pending) continue; // decided by an earlier one of these (a superseding plan)
+		if (a == nullptr || a->state != ApprovalState::Pending) continue; // decided by an earlier one of these (its plan, a superseding plan)
+		/* A plan is approved whole or not at all: approve all takes it only when its filter selects
+		 * every row, and then once. Deny all withdraws it whole when it selects any row. */
+		if (approve && !a->plan.empty()) {
+			const std::vector<PendingApproval *> rows = PlanRows(*a);
+			const bool every = std::ranges::all_of(rows, [&filter](const PendingApproval *r) {
+				return Rules::Applies(filter, Rules::Subject{r->mcp_tool, r->tool, json::parse(r->canonical_args, nullptr, false)});
+			});
+			if (!every) {
+				out.skipped++;
+				out.skipped_ids.push_back({id, fmt::format("plan '{}' partly matched by the filter: it is approved whole or not at all", a->plan)});
+				out.lines.push_back(OutcomeLine(*a, "skipped: " + out.skipped_ids.back().error));
+				continue;
+			}
+			std::string hold;
+			for (const PendingApproval *r : rows) {
+				if (hold = UnattendedHold(*r, spec.via); !hold.empty()) break;
+			}
+			if (!hold.empty()) {
+				out.skipped++;
+				out.skipped_ids.push_back({id, fmt::format("plan '{}': {}", a->plan, hold)});
+				out.lines.push_back(OutcomeLine(*a, "skipped: " + out.skipped_ids.back().error));
+				continue;
+			}
+		}
 		if (approve && now > a->expiry_tick) { out.skipped++; out.skipped_ids.push_back({id, "expired"}); out.lines.push_back(OutcomeLine(*a, "skipped: expired")); continue; }
 		if (approve && !Rules::MayDecide(Rules::Effect::Allow, spec.via, a->tool)) {
 			out.skipped++;
@@ -2165,12 +2324,58 @@ BulkOutcome DecideAll(bool approve, const Rules::Spec &spec)
 	return out;
 }
 
+/** The pending rows of the plan `a` belongs to (itself included); just `a` when it has no plan. */
+static std::vector<PendingApproval *> PlanRows(PendingApproval &a)
+{
+	std::vector<PendingApproval *> rows;
+	if (a.plan.empty()) { rows.push_back(&a); return rows; }
+	for (auto &o : _approvals) {
+		if (o.state == ApprovalState::Pending && o.plan == a.plan && o.company == a.company) rows.push_back(&o);
+	}
+	return rows;
+}
+
+/**
+ * Approve a whole plan at once: every row is checked again first (not expired, still valid against
+ * the game as it is now), and when any is not, the whole plan is retired with the reason and
+ * nothing of it is enacted. Then every row executes, in the same main-thread call.
+ */
+static bool ApprovePlan(PendingApproval &first, std::string &message, std::string_view via)
+{
+	const uint64_t now = (uint64_t)TimerGameTick::counter;
+	std::vector<PendingApproval *> rows = PlanRows(first);
+	std::string why;
+	for (PendingApproval *r : rows) {
+		if (now > r->expiry_tick) { why = fmt::format("#{} expired", r->id); break; }
+		json errs = json::array();
+		ValidateAction(r->tool, json::parse(r->canonical_args), errs);
+		if (!errs.empty()) { why = fmt::format("#{} no longer valid: {}", r->id, errs.dump()); break; }
+	}
+	if (!why.empty()) {
+		for (PendingApproval *r : rows) { r->state = ApprovalState::Denied; r->settled_by = "plan refused: " + why; }
+		message = fmt::format("plan '{}' ({} setting(s)) refused whole, nothing enacted: {}", first.plan, rows.size(), why);
+		Debug(Facility::Net, Severity::Error, "[prismatic-mcp] {}", message);
+		return false;
+	}
+	for (PendingApproval *r : rows) r->state = ApprovalState::Approved;
+	Debug(Facility::Net, Severity::Error, "[prismatic-mcp] approved plan '{}' ({} setting(s)) via {}", first.plan, rows.size(), via);
+	size_t executed = 0;
+	for (PendingApproval *r : rows) {
+		json out = ExecuteApproval(*r, via);
+		if (out["status"] == "executed") executed++;
+	}
+	message = fmt::format("approved plan '{}' ({} setting(s)): {} executed", first.plan, rows.size(), executed);
+	return executed == rows.size();
+}
+
 bool ApproveById(uint64_t id, std::string &message, std::string_view via)
 {
 	PendingApproval *a = FindApproval(id);
 	if (a == nullptr) { message = fmt::format("no approval #{}", id); return false; }
 	uint64_t now = (uint64_t)TimerGameTick::counter;
 	if (a->state != ApprovalState::Pending) { message = fmt::format("approval #{} is not pending", id); return false; }
+	/* A row of a plan approves the whole plan (research/design-approval-countdown-owner-companies.md). */
+	if (!a->plan.empty()) return ApprovePlan(*a, message, via);
 	if (now > a->expiry_tick) { message = fmt::format("approval #{} expired", id); return false; }
 	a->state = ApprovalState::Approved;
 	Debug(Facility::Net, Severity::Error, "[prismatic-mcp] approved #{} ({}) via {}", id, a->tool, via);
@@ -2447,6 +2652,12 @@ static void SettleDueApprovals()
 		} else {
 			a.settled_by = "deadline keep";
 		}
+		/* A plan is retired whole, as it would have been approved whole. */
+		for (PendingApproval *r : PlanRows(a)) {
+			if (r == &a) continue;
+			r->state = ApprovalState::Denied;
+			r->settled_by = a.settled_by + fmt::format(" (plan '{}', with #{})", a.plan, a.id);
+		}
 		a.state = ApprovalState::Denied;
 		Debug(Facility::Net, Severity::Error, "[prismatic-mcp] deadline: approval #{} ({}) retired unanswered after {} game day(s); nothing enacted",
 			a.id, a.tool, days);
@@ -2482,6 +2693,16 @@ bool DenyById(uint64_t id, std::string &message, std::string_view via)
 	/* A decided approval stays as it was decided: denying a consumed one would relabel an action
 	 * that ran. */
 	if (a->state != ApprovalState::Pending) { message = fmt::format("approval #{} is not pending", id); return false; }
+	/* A row of a plan denies the whole plan: half of it is never left to settle on its own. */
+	if (!a->plan.empty()) {
+		std::vector<PendingApproval *> rows = PlanRows(*a);
+		for (PendingApproval *r : rows) {
+			r->state = ApprovalState::Denied;
+			if (!via.empty()) r->settled_by = fmt::format("denied via {} (plan '{}')", via, a->plan);
+		}
+		message = fmt::format("denied plan '{}' ({} setting(s))", a->plan, rows.size());
+		return true;
+	}
 	a->state = ApprovalState::Denied;
 	if (!via.empty()) a->settled_by = fmt::format("denied via {}", via);
 	message = fmt::format("denied #{}", id);

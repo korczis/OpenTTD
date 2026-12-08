@@ -1306,6 +1306,51 @@ TEST_CASE("A chat line is capped at a UTF-8 boundary, and a newer AI settings pl
 	CHECK(SettingKeys("ai.set_settings", json::array()).empty());
 }
 
+TEST_CASE("A re-plan's settings carry one plan id and settle as one plan; a newer plan replaces an older one", "[prismatic_mcp]")
+{
+	/* research/design-approval-countdown-owner-companies.md, option (a). In run 12609 rows of plans
+	 * nine months apart completed one freight slot, and the bot left its autopilot for 17 months. */
+	CHECK(ValidPlanId(json("replan-0-350647")));
+	CHECK(ValidPlanId(json("a.b:c_d-1")));
+	CHECK(ValidPlanId(json(std::string(PLAN_ID_MAX, 'x'))));
+	CHECK_FALSE(ValidPlanId(json(std::string(PLAN_ID_MAX + 1, 'x'))));
+	CHECK_FALSE(ValidPlanId(json("")));
+	CHECK_FALSE(ValidPlanId(json("has space")));
+	CHECK_FALSE(ValidPlanId(json("semi;colon")));
+	CHECK_FALSE(ValidPlanId(json(7)));
+
+	auto row = [](int company, const char *name, int value, const char *plan) {
+		json j = {{"company", company}, {"name", name}, {"value", value}};
+		if (plan != nullptr) j["plan"] = plan;
+		return j;
+	};
+	CHECK(PlanOf("ai.set_setting", row(0, "fr_from", 1, "p1")) == "p1");
+	CHECK(PlanOf("ai.set_setting", row(0, "fr_from", 1, nullptr)).empty());
+	CHECK(PlanOf("ai.set_setting", json{{"company", 0}, {"name", "x"}, {"value", 1}, {"plan", "bad id"}}).empty());
+	CHECK(PlanOf("ai.set_settings", json{{"company", 0}, {"settings", {{"x", 1}}}, {"plan", "p1"}}).empty());
+	CHECK(PlanOf("ai.set_setting", json::array()).empty());
+
+	using PC = PlanConflict;
+	/* A newer plan withdraws every pending row of an older plan of the company, whatever the keys. */
+	CHECK(PlanSupersedes("ai.set_setting", row(0, "fr_to", 2, "p2"), "ai.set_setting", row(0, "fr_from", 1, "p1")) == PC::Withdraw);
+	/* ... but not another company's plan. */
+	CHECK(PlanSupersedes("ai.set_setting", row(0, "fr_to", 2, "p2"), "ai.set_setting", row(1, "fr_to", 1, "p1")) == PC::None);
+	/* Within one plan, rows of different settings stand together; the same setting again replaces the older row. */
+	CHECK(PlanSupersedes("ai.set_setting", row(0, "fr_to", 2, "p1"), "ai.set_setting", row(0, "fr_from", 1, "p1")) == PC::None);
+	CHECK(PlanSupersedes("ai.set_setting", row(0, "fr_to", 3, "p1"), "ai.set_setting", row(0, "fr_to", 2, "p1")) == PC::Withdraw);
+	/* A change outside any plan to a setting a pending plan holds is refused; to another setting it is independent. */
+	CHECK(PlanSupersedes("ai.set_setting", row(0, "fr_to", 9, nullptr), "ai.set_setting", row(0, "fr_to", 2, "p1")) == PC::Refuse);
+	CHECK(PlanSupersedes("ai.set_setting", row(0, "cash_reserve", 9, nullptr), "ai.set_setting", row(0, "fr_to", 2, "p1")) == PC::None);
+	/* A plan's row withdraws an older change outside any plan of the same setting; two changes outside plans behave as before. */
+	CHECK(PlanSupersedes("ai.set_setting", row(0, "fr_to", 2, "p1"), "ai.set_setting", row(0, "fr_to", 9, nullptr)) == PC::Withdraw);
+	CHECK(PlanSupersedes("ai.set_setting", row(0, "x", 2, nullptr), "ai.set_setting", row(0, "x", 1, nullptr)) == PC::Withdraw);
+	CHECK(PlanSupersedes("ai.set_setting", row(0, "x", 2, nullptr), "ai.set_setting", row(0, "y", 1, nullptr)) == PC::None);
+	/* Not AI settings, or nothing to compare: independent. */
+	CHECK(PlanSupersedes("game.set_pause", json{{"company", 0}, {"pause", true}}, "ai.set_setting", row(0, "x", 1, "p1")) == PC::None);
+	CHECK(PlanSupersedes("ai.set_setting", json::array(), "ai.set_setting", row(0, "x", 1, "p1")) == PC::None);
+	CHECK(PlanSupersedes("ai.set_setting", row(0, "x", 1, "p2"), "ai.set_setting", json{{"name", "x"}, {"value", 1}, {"plan", "p1"}}) == PC::None);
+}
+
 TEST_CASE("An unanswered approval is settled at its deadline with the operator's standing verdict, keep by default", "[prismatic_mcp]")
 {
 	DeadlinePolicy keep;  /* the policy a server starts with */
@@ -1466,6 +1511,64 @@ TEST_CASE("A rule's JSON matcher: plain keys match a subset, $ paths select, str
 	CHECK(R::MatcherError(json::array()).has_value());
 	CHECK(R::MatcherError("x").has_value());
 	CHECK(R::MatcherError({{"a", json::array({json{{"$[", 1}}})}}).has_value()); // a bad path at any depth
+}
+
+TEST_CASE("A standing rule decides a plan whole or not at all, and only once its rows stopped arriving", "[prismatic_mcp]")
+{
+	/* #268's plans settle all or none; #270's rules decide single rows. Together: an allow rule that
+	 * matched one row of a plan would enact half of it (the failure of run 12609). */
+	namespace R = PrismaticMCP::Rules;
+	auto rule = [](uint64_t id, R::Effect e, std::string tool, json match, std::string via) {
+		R::Rule r;
+		r.id = id;
+		r.effect = e;
+		r.tool = std::move(tool);
+		r.match = std::move(match);
+		r.created_via = std::move(via);
+		return r;
+	};
+	const json from = {{"company", 0}, {"name", "fr_from"}, {"value", 6}, {"plan", "p1"}};
+	const json to = {{"company", 0}, {"name", "fr_to"}, {"value", 13}, {"plan", "p1"}};
+	const std::vector<R::Subject> plan = {{"openttd.ai.set_setting", "ai.set_setting", from}, {"openttd.ai.set_setting", "ai.set_setting", to}};
+
+	/* An allow rule that matches one row leaves the plan to the owner. */
+	std::vector<R::Rule> one = {rule(1, R::Effect::Allow, "openttd.ai.*", {{"name", "fr_from"}}, "console")};
+	R::PlanVerdict v = R::DecidePlan(one, plan);
+	CHECK(v.ruling == R::PlanRuling::Partial);
+	REQUIRE(v.rule != nullptr);
+	CHECK(v.rule->id == 1);
+	CHECK(R::PlanRulingName(v.ruling) == "partly matched");
+	/* One that matches every row approves it. */
+	std::vector<R::Rule> both = {rule(1, R::Effect::Allow, "openttd.ai.*", {{"name", "fr_*"}}, "console")};
+	v = R::DecidePlan(both, plan);
+	CHECK(v.ruling == R::PlanRuling::Allow);
+	CHECK(R::PlanRulingName(v.ruling) == "allow");
+	/* Two allow rules that each cover one row do not add up: a plan is decided by one rule. */
+	std::vector<R::Rule> halves = {rule(1, R::Effect::Allow, "*", {{"name", "fr_from"}}, "console"), rule(2, R::Effect::Allow, "*", {{"name", "fr_to"}}, "console")};
+	CHECK(R::DecidePlan(halves, plan).ruling == R::PlanRuling::Partial);
+	/* A deny rule that matches any row denies the whole plan, over every allow rule. */
+	std::vector<R::Rule> deny = {rule(1, R::Effect::Allow, "*", {{"name", "fr_*"}}, "console"), rule(2, R::Effect::Deny, "*", {{"name", "fr_to"}}, "panel")};
+	v = R::DecidePlan(deny, plan);
+	CHECK(v.ruling == R::PlanRuling::Deny);
+	REQUIRE(v.rule != nullptr);
+	CHECK(v.rule->id == 2);
+	CHECK(R::PlanRulingName(v.ruling) == "deny");
+	/* An allow rule that may not decide one row (an owner-only tool, from the panel) does not decide the plan. */
+	const json settings = {{"company", 0}, {"settings", {{"fr_from", 6}}}};
+	const std::vector<R::Subject> mixed = {{"openttd.ai.set_setting", "ai.set_setting", from}, {"openttd.ai.set_settings", "ai.set_settings", settings}};
+	std::vector<R::Rule> panel = {rule(1, R::Effect::Allow, "openttd.ai.*", json(), "panel")};
+	CHECK(R::DecidePlan(panel, mixed).ruling == R::PlanRuling::Partial);
+	/* No rule, or no rows: nothing is decided. */
+	CHECK(R::DecidePlan({}, plan).ruling == R::PlanRuling::None);
+	CHECK(R::DecidePlan(both, {}).ruling == R::PlanRuling::None);
+	CHECK(R::PlanRulingName(R::PlanRuling::None) == "none");
+
+	/* A plan is decided by a rule only once quiet: its newest row two game days old. */
+	CHECK_FALSE(PlanQuiet(1000, 1000));
+	CHECK_FALSE(PlanQuiet(1000, 1000 + PLAN_QUIET_TICKS - 1));
+	CHECK(PlanQuiet(1000, 1000 + PLAN_QUIET_TICKS));
+	CHECK_FALSE(PlanQuiet(1000, 999)); // a tick before its creation (a reloaded world) is not quiet
+	CHECK(PLAN_QUIET_TICKS == 2 * DEADLINE_DAY_TICKS);
 }
 
 TEST_CASE("A deny rule wins over an allow rule, and an allow rule from the panel never decides an owner-only tool", "[prismatic_mcp]")

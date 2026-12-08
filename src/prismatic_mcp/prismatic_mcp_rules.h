@@ -475,6 +475,66 @@ inline Verdict Decide(const std::vector<Rule> &rules, const Subject &s)
 	return v;
 }
 
+/** How the rules decide a plan: its rows settle all or none (#268), so a rule decides all of them or none. */
+enum class PlanRuling : uint8_t {
+	None,    ///< no rule decides any row: the plan waits for the owner
+	Deny,    ///< a deny rule applies to a row: the whole plan is withdrawn, which enacts nothing
+	Allow,   ///< one allow rule applies to every row and may decide each: the whole plan is approved
+	Partial, ///< allow rules decide some rows but no one rule all of them: the plan waits for the owner
+};
+
+/** The rules' verdict on a plan, and the rule that gives it (Deny, Allow and Partial name one). */
+struct PlanVerdict {
+	PlanRuling ruling = PlanRuling::None;
+	const Rule *rule = nullptr;
+};
+
+/**
+ * The verdict of the rules on a whole plan (ADR 0041 over #268's plans). A deny rule that applies to
+ * any row withdraws the plan, as it would that row. An allow rule approves the plan only when it
+ * applies to every row and may decide each: one that matches some rows would otherwise enact half a
+ * plan, the failure plans exist to prevent (run 12609). Rules are taken in id order.
+ * @param rules The rules.
+ * @param rows The plan's pending rows.
+ * @return The ruling and its rule.
+ */
+inline PlanVerdict DecidePlan(const std::vector<Rule> &rules, const std::vector<Subject> &rows)
+{
+	if (rows.empty()) return {};
+	for (const Subject &s : rows) {
+		const Verdict v = Decide(rules, s);
+		if (v.decides != nullptr && v.decides->effect == Effect::Deny) return {PlanRuling::Deny, v.decides};
+	}
+	for (const Rule &r : rules) {
+		if (r.effect != Effect::Allow) continue;
+		bool all = true;
+		for (const Subject &s : rows) {
+			if (!Applies(r, s) || !MayDecide(r.effect, r.created_via, s.action)) { all = false; break; }
+		}
+		if (all) return {PlanRuling::Allow, &r};
+	}
+	for (const Subject &s : rows) {
+		const Verdict v = Decide(rules, s);
+		if (v.decides != nullptr) return {PlanRuling::Partial, v.decides};
+	}
+	return {};
+}
+
+/**
+ * The word of a plan ruling, for openttd://approvals.
+ * @param r The ruling.
+ * @return "none", "deny", "allow" or "partly matched".
+ */
+inline std::string_view PlanRulingName(PlanRuling r)
+{
+	switch (r) {
+		case PlanRuling::Deny: return "deny";
+		case PlanRuling::Allow: return "allow";
+		case PlanRuling::Partial: return "partly matched";
+		default: return "none";
+	}
+}
+
 /**
  * The word of an effect.
  * @param e The effect.
