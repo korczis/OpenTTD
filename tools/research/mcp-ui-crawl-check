@@ -23,18 +23,39 @@
 //
 // Controls whose label says they end something (stop, quit, kill, delete, remove, reset, close)
 // run last on their page, so they cannot take the stack away from the other controls. A
-// navigation is followed by a return to the page.
+// navigation is followed by a return to the page. A toast or notification over a control is closed
+// first (its Close or Dismiss), as a person closes it. A failed request is judged on the document
+// that made it: a poll's failure before the next action, as the page's own (background) record;
+// one answered after the page was left is not the next page's.
+//
+// Preconditions are reached, not listed. A disabled control waits for a later round (a field's
+// change enables its Apply), and a field is filled with a value it does not hold yet. A control
+// still waiting after the rounds gets a precondition phase: every control already driven, and
+// every link into the same page (a query link the page runs in place), is pressed again, one at a
+// time; a waiting control that becomes enabled meanwhile, even for a moment (Stop while a run
+// streams), is driven at once, its verdict naming what enabled it.
+// A control nothing enabled is UNREACHED, unless the page itself says why a person cannot use it
+// either: a select with fewer than two options (nothing to choose), or a control inside
+// [data-unavailable="<reason>"] whose reason the page shows as text. That is BLOCKED, listed with
+// its reason, and not counted as driven; a page that can hide such a control should hide it.
 //
 // e2e-covers: *
 //
 // Usage: tools/research/mcp-ui-crawl-check <panel-url> [--hub <hub-url>] [--json FILE] [--max-actions N]
+//                                          [--only "panel /scripts,hub /" (those pages; the rest NOTRUN)]
 //
 // The stack must be a disposable one, because the crawl presses everything:
 // - start it with tools/research/mcp-e2e, giving MCP_RHAI_PATH a scratch copy of
 //   tools/research/mcp-panel/rhai, so that the Scripts page's Save writes there and not into the
 //   repository;
 // - start the hub with an empty --registry and --panel <panel-url>. A hub that sees any other
-//   instance is refused, so a game someone is playing is never crawled.
+//   instance is refused, so a game someone is playing is never crawled;
+// - give the stack PRISMATIC_STORE_DIR and PRISMATIC_MCP_REGISTRY, each an empty scratch dir. A
+//   panel whose store directory holds another store, or whose registry lists another instance, is
+//   refused: GET /api/calibration reads every store beside its own (89 of them, more than 30 s, in
+//   the shared default directory, and through the running panel that holds a locked one), the
+//   Mesh pages act on every listed instance, and the crawl's POST /api/calibration would publish
+//   this throwaway game's reading into the stores every later calibrated bot starts from.
 // Exit 0 when every control of every page passes, 1 otherwise, 2 on bad usage. Drives the installed
 // Chrome through playwright-core (npm ci in tools/research/mcp-panel); CHROME overrides its path.
 import fs from 'node:fs';
@@ -48,7 +69,7 @@ const ENDING = /\b(stop|quit|kill|delete|remove|reset|close|shut ?down|deny)\b/i
 
 /** The controls of a page as the browser sees them: [{key, pattern, kind, label, href, ending}]. Run
     in the page. A control is visible, enabled and not inert; its key is inferred from its markup. */
-export function inventory() {
+export function inventory(why = () => null) {
   const SEL = 'a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], [role=tab], [role=switch], [role=menuitem], [onclick]';
   const seen = new Set();
   const out = [];
@@ -63,11 +84,16 @@ export function inventory() {
     const style = getComputedStyle(el);
     const toggle = el.type === 'checkbox' && el.closest('label');
     if ((!r.width || !r.height) && !toggle || style.visibility === 'hidden' || style.display === 'none' || el.closest('[inert],[aria-hidden="true"]')) continue;
+    // Inside a closed <details> a control keeps its box but is not shown (Chrome hides the content
+    // with content-visibility): it is offered once its summary opens it, in a later round.
+    const shut = el.closest('details:not([open])');
+    if (shut && !shut.querySelector(':scope > summary')?.contains(el)) continue;
+    if (el.checkVisibility && !el.checkVisibility({ contentVisibilityAuto: true, visibilityProperty: true }) && !toggle) continue;
     const tag = el.tagName.toLowerCase();
     const type = tag === 'input' ? (el.type || 'text') : tag;
     const kind = tag === 'a' ? 'link' : ['checkbox', 'radio'].includes(type) ? 'check' : tag === 'select' ? 'select'
       : ['text', 'search', 'number', 'url', 'email', 'password', 'range', 'date', 'textarea', 'tel', 'color'].includes(type) ? 'field' : 'press';
-    const dataAttrs = [...el.attributes].filter((a) => a.name.startsWith('data-') && !/^data-(state|testid|crawl-key|dirty|failure)$/.test(a.name));
+    const dataAttrs = [...el.attributes].filter((a) => a.name.startsWith('data-') && !/^data-(state|testid|crawl-key|dirty|failure|unavailable)$/.test(a.name));
     const data = dataAttrs.map((a) => a.name).sort().join(',');
     // A generated row (one per setting, per approval) carries data-* attributes: its pattern is those
     // names, whatever its id, so forty fields of one kind are one pattern. A control of its own is its id.
@@ -82,9 +108,13 @@ export function inventory() {
     if (seen.has(key)) continue;
     seen.add(key);
     el.dataset.crawlKey = key;
-    // disabled: :disabled covers a control inside a disabled fieldset too.
-    out.push({ key, pattern, kind, selector, disabled: el.matches(':disabled') || !!el.closest('[aria-disabled="true"]'),
-      label: label(el), href: tag === 'a' ? el.href : '', external: tag === 'a' && el.origin !== location.origin });
+    // :disabled covers a control inside a disabled fieldset too; it waits for a later round.
+    const disabled = el.matches(':disabled') || !!el.closest('[aria-disabled="true"]');
+    // The ids around it, nearest first: the precondition phase tries the controls beside a waiting
+    // one first (an AI select before the settings form it fills).
+    const scope = [];
+    for (let a = el.parentElement; a && scope.length < 8; a = a.parentElement) if (a.id) scope.push(a.id);
+    out.push({ key, pattern, kind, selector, disabled, scope, why: disabled ? why(el) : null, label: label(el), href: tag === 'a' ? el.href : '', external: tag === 'a' && el.origin !== location.origin });
   }
   return out;
 }
@@ -99,15 +129,35 @@ export function representatives(items) {
   return [...by.values()];
 }
 
-/** A value a field accepts, inferred from its type and constraints (run in the page on the element). */
+/** A value a field accepts and does not hold yet, inferred from its type and constraints (run in the
+    page on the element): a field filled with the value it already holds changes nothing, and the
+    controls waiting for a change (Apply, Reset) would never be enabled. */
 export function sample(el) {
   const t = el.type || el.tagName.toLowerCase();
-  if (t === 'number' || t === 'range') { const min = Number(el.min || 0), max = el.max === '' ? min + 10 : Number(el.max); return String(Math.min(max, min + (Number(el.step) || 1))); }
-  if (t === 'url') return 'https://example.org/';
-  if (t === 'email') return 'crawl@example.org';
-  if (t === 'date') return '1950-01-01';
-  if (t === 'color') return '#3987e5';
-  return el.maxLength > 0 && el.maxLength < 5 ? 'x' : 'crawl';
+  const now = String(el.value ?? '');
+  const pick = (...vs) => vs.map(String).find((v) => v !== now) ?? String(vs[0]);
+  if (t === 'number' || t === 'range') {
+    const step = Number(el.step) || 1;
+    const min = el.min === '' ? 0 : Number(el.min);
+    const max = el.max === '' ? min + 10 * step : Number(el.max);
+    return pick(...[min + step, min, max, min + 2 * step].map((v) => Math.min(max, Math.max(min, v))));
+  }
+  if (t === 'url') return pick('https://example.org/', 'https://example.org/crawl');
+  if (t === 'email') return pick('crawl@example.org', 'crawl2@example.org');
+  if (t === 'date') return pick('1950-01-01', '1951-01-01');
+  if (t === 'color') return pick('#3987e5', '#e53939');
+  return el.maxLength > 0 && el.maxLength < 5 ? pick('x', 'y') : pick('crawl', 'crawl2');
+}
+
+/** Why a control the crawl could not enable is not one a person can use either, when the page says
+    so: a select with fewer than two options has nothing to choose, and a control the page marks
+    data-unavailable="<reason>" (and shows that reason beside it) waits for something this stack
+    lacks. Run in the page on the element; null when nothing explains it. */
+export function unavailable(el) {
+  if (el.tagName === 'SELECT' && [...el.options].filter((o) => !o.disabled).length < 2) return 'one option: nothing to choose';
+  // The reason counts only when the person can read it: the page's visible text holds it.
+  const own = el.closest('[data-unavailable]');
+  return own && document.body.innerText.toLowerCase().includes(own.dataset.unavailable.toLowerCase()) ? own.dataset.unavailable : null;
 }
 
 async function crawlPage(browser, base, p, opts) {
@@ -118,10 +168,21 @@ async function crawlPage(browser, base, p, opts) {
   let requests = 0;
   page.on('pageerror', (e) => errors.push(e.message));
   page.on('dialog', (d) => d.dismiss().catch(() => {}));
-  page.on('request', () => { requests++; });
+  // A request belongs to the document that made it: one that answers after a navigation (a poll of
+  // the page just left) cannot be shown by a page that is gone, and is not the new page's failure.
+  let documents = 0;
+  const madeIn = new WeakMap();
+  // A new document starts with its navigation request (an address the page writes itself with
+  // history.replaceState makes none, and keeps its document).
+  page.on('request', (r) => {
+    requests++;
+    if (r.isNavigationRequest() && r.frame() === page.mainFrame()) documents++;
+    madeIn.set(r, documents);
+  });
+  const current = (r) => r.isNavigationRequest() || madeIn.get(r) === documents;
   const where = (r) => `${r.method()} ${r.url().slice(base.length).split('?')[0]}`;
-  page.on('requestfailed', (r) => { if (r.url().startsWith(base) && !/ERR_ABORTED/.test(r.failure()?.errorText || '')) failed.push(`${where(r)}: ${r.failure()?.errorText}`); });
-  page.on('response', (r) => { if (r.url().startsWith(base) && r.status() >= 400) failed.push(`${where(r.request())}: ${r.status()}`); });
+  page.on('requestfailed', (r) => { if (r.url().startsWith(base) && current(r) && !/ERR_ABORTED/.test(r.failure()?.errorText || '')) failed.push(`${where(r)}: ${r.failure()?.errorText}`); });
+  page.on('response', (r) => { if (r.url().startsWith(base) && current(r.request()) && r.status() >= 400) failed.push(`${where(r.request())}: ${r.status()}`); });
   /** The failures the page does not show: no new toast and no visible, texted element marked for it. */
   const unshown = async (list, toastsBefore) => (list.length ? page.evaluate(({ list, toastsBefore }) => {
     if (document.querySelectorAll('[data-toast]').length > toastsBefore) return [];
@@ -139,7 +200,12 @@ async function crawlPage(browser, base, p, opts) {
     await page.goto(url, { waitUntil: 'load' });
     await page.waitForTimeout(opts.settle);
   };
+  // The page is its path: a query or a hash it writes (a query in the address, a chosen tab) keeps it.
+  const pathOf = (u) => { const x = new URL(u); return x.origin + x.pathname.replace(/\/$/, ''); };
+  let home = pathOf(url);
+  const leftPage = () => pathOf(page.url()) !== home;
   await open();
+  home = pathOf(page.url()); // where the page lands (/scripts opens its first script, /scripts/arena)
   const loadSilent = [...new Set(await unshown(failed.splice(0), 0))];
   record({ key: '(load)', pattern: '(load)', label: '', kind: 'page' }, errors.length ? 'FAIL' : loadSilent.length ? 'SILENT' : 'PASS',
     [...errors, ...loadSilent].join('; '));
@@ -148,79 +214,275 @@ async function crawlPage(browser, base, p, opts) {
   // earlier action may enable it (Apply after a change). Seen and never driven is UNREACHED.
   const done = new Set();
   const seen = new Map();
+  const driven = []; // the controls pressed, in order: the enablers of the precondition phase
   let actions = 0;
+  // Only this page's controls are noted: a control that navigated elsewhere shows another page's.
+  // The reason a disabled one gave when it was last seen is kept: a page reopened to a state before
+  // that reason (no search yet) does not take it back.
+  const reasons = new Map();
+  const note = (items) => {
+    if (leftPage()) return;
+    for (const i of items) {
+      if (!seen.has(i.pattern)) seen.set(i.pattern, i);
+      if (i.why) reasons.set(i.pattern, i.why);
+    }
+  };
+  /** The inventory of the page as it is now, each disabled control with the reason it shows. */
+  const look = () => page.evaluate(`(${inventory})(${unavailable})`);
+  // A poll's failure in the background is judged on the page that made it, before the next action,
+  // and recorded once as the page's own (it is not the next control's doing).
+  const background = new Set();
+  const judgeBackground = async () => {
+    const pending = [...new Set(failed.splice(0))];
+    for (const f of await unshown(pending, 0)) {
+      if (background.has(f.split(': ')[0])) continue;
+      background.add(f.split(': ')[0]);
+      record({ key: '(background)', pattern: `(background) ${f.split(': ')[0]}`, label: '', kind: 'poll' }, 'SILENT', f);
+    }
+  };
+
+  /** A link: one to this server answers below 400 (fetched, not followed). */
+  const checkLink = async (item) => {
+    done.add(item.pattern);
+    if (item.external || !item.href || /^(javascript|mailto):/.test(item.href)) { record(item, 'SKIP', item.external ? 'another site' : 'not a page'); return; }
+    const target = item.href.split('#')[0];
+    if (target === url || target === url + '/' || item.href.includes('#')) { record(item, 'PASS', 'in-page anchor'); return; }
+    // A link a person follows is answered while they wait: opts.linkTimeout is that patience.
+    const r = await page.request.get(target, { timeout: opts.linkTimeout }).catch((e) => ({ status: () => `error ${e.message.split('\n')[0]}` }));
+    record(item, typeof r.status() === 'number' && r.status() < 400 ? 'PASS' : 'FAIL', `GET ${target.slice(base.length)} ${r.status()}`);
+  };
+
+  /** Locate a control of the inventory `now` (stamped by it): by id, else by the stamp. */
+  const locate = (hit) => page.locator(hit.selector || `[data-crawl-key="${hit.key.replace(/"/g, '\\"')}"]`).first();
+
+  /** What covers a control (a toast, a notification in a fixed corner) is closed as a person closes
+      it: its Close or Dismiss button, else Escape. True when something was closed. */
+  const uncover = async (el) => {
+    const closed = await el.evaluate((e) => {
+      // In the middle of the screen first: a drawer or toast stack pinned to an edge may then no
+      // longer cover it, and elementFromPoint sees only what is on the screen.
+      e.scrollIntoView({ block: 'center', inline: 'center' });
+      const r = e.getBoundingClientRect();
+      let top = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+      if (!top || e.contains(top) || top.contains(e)) return false;
+      while (top && top !== document.body && !['fixed', 'sticky'].includes(getComputedStyle(top).position)) top = top.parentElement;
+      if (!top || top === document.body) return false;
+      const card = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2).closest('[role=alert],[role=status],[data-toast]') || top;
+      const close = [...card.querySelectorAll('button')].find((b) => /close|dismiss/i.test(b.getAttribute('aria-label') || b.textContent));
+      if (!close) return 'escape';
+      close.click();
+      return true;
+    }).catch(() => false);
+    // A layer without a Close (a card maximized over the page, "Restore (Esc)") goes with Escape.
+    if (closed === 'escape') await page.keyboard.press('Escape').catch(() => {});
+    return !!closed;
+  };
+
+  /** Act on a control as a person does: fill a field (and Enter), choose another option, toggle a
+      box, press anything else; a toast over it is closed first. Returns null when it acted, else why
+      not ('one option'). */
+  const act = async (item, hit, el) => {
+    try { return await press(item, hit, el); } catch (e) {
+      // Covered (a toast, a drawer), or off the screen behind a card maximized to full screen,
+      // which Escape restores.
+      if (!/intercepts pointer events|outside of the viewport/.test(e.message)) throw e;
+      for (let n = 0; n < 6 && await uncover(el); n++) { /* every toast stacked over it */ }
+      return press(item, hit, el);
+    }
+  };
+  const press = async (item, hit, el) => {
+    if (item.kind === 'field') await el.fill(await el.evaluate(sample), { timeout: 3000 }).then(() => el.press('Enter').catch(() => {}));
+    else if (item.kind === 'select') {
+      const { values, now } = await el.evaluate((s) => ({ values: [...s.options].filter((o) => !o.disabled).map((o) => o.value), now: s.value }));
+      if (values.length < 2) return 'one option: nothing to choose';
+      await el.selectOption(values.find((v) => v !== now) ?? values[0], { timeout: 3000 });
+    } else if (item.kind === 'check') {
+      // A Flowbite toggle hides its input (sr-only) under a label: press the label, as a person does.
+      const box = await el.boundingBox();
+      if (box && box.width <= 2) await page.locator(`label:has(${hit.selector || `[data-crawl-key="${hit.key}"]`})`).first().click({ timeout: 3000 });
+      else await el.click({ timeout: 3000 });
+    } else await el.click({ timeout: 3000 });
+    return null;
+  };
+
+  /** Drive one control and judge what it did. False when it is gone or disabled now (a later round,
+      or the precondition phase, may reach it); `why` says what enabled it, for the record. */
+  const drive = async (item, why = '') => {
+    // The page may have redrawn or been reopened since the inventory: stamp the keys again, and
+    // find the control by its pattern when its exact key (a row's values) changed meanwhile.
+    if (leftPage()) await open();
+    await judgeBackground();
+    const now = await look();
+    note(representatives(now));
+    const hit = now.find((i) => i.key === item.key) || now.find((i) => i.pattern === item.pattern);
+    if (!hit || hit.disabled) return false;
+    done.add(item.pattern);
+    const el = locate(hit);
+    const before = await page.evaluate(() => ({ html: document.body.innerHTML.length + ':' + document.body.innerHTML.slice(-2000), toasts: document.querySelectorAll('[data-toast]').length, focus: document.activeElement?.outerHTML.slice(0, 200), url: location.href }));
+    const req0 = requests;
+    try {
+      const skip = await act(item, hit, el);
+      if (skip) { record(item, 'SKIP', skip); return true; }
+    } catch (e) {
+      // Gone while it was pressed (a toast that timed out, a row redrawn by a poll): it waits again.
+      const still = (await look().catch(() => [])).some((i) => i.pattern === item.pattern && !i.disabled);
+      if (!still) { done.delete(item.pattern); return false; }
+      // Why Playwright could not act, from its call log: what covers it, or what it waited for.
+      const cause = (e.message.match(/[^\n]*(intercepts pointer events|not visible|not enabled|not stable|outside of the viewport|detached)[^\n]*/) || [''])[0].replace(/\x1b\[[0-9;]*m/g, '').trim();
+      record(item, 'FAIL', `could not ${item.kind}: ${e.message.split('\n')[0]}${cause ? ` (${cause.slice(0, 200)})` : ''}`);
+      return true;
+    }
+    driven.push(item);
+    await page.waitForTimeout(opts.settle);
+    const after = await page.evaluate(() => ({ html: document.body.innerHTML.length + ':' + document.body.innerHTML.slice(-2000), toasts: document.querySelectorAll('[data-toast]').length, toastText: [...document.querySelectorAll('[data-toast="red"]')].map((t) => t.textContent).join(' | '), focus: document.activeElement?.outerHTML.slice(0, 200), url: location.href }));
+    const bad = [...new Set(failed.splice(0))];
+    const silent = [...new Set(await unshown(bad, before.toasts))];
+    const did = requests > req0 || after.html !== before.html || after.url !== before.url || after.focus !== before.focus || after.toasts !== before.toasts;
+    // A field of a form with a submit control is that submit's input: it does its part by holding
+    // the value it was given (shown in the control) until the form is sent, which is judged itself.
+    const input = !did && ['field', 'select', 'check'].includes(item.kind) && !leftPage()
+      ? await el.evaluate((e) => (e.form && e.form.querySelector('[type=submit], button:not([type])') ? (e.form.querySelector('[type=submit], button:not([type])').textContent || 'submit').trim() : null)).catch(() => null) : null;
+    const via = why ? ` (${why})` : '';
+    if (errors.length) record(item, 'FAIL', `page error: ${errors.splice(0).join('; ')}${via}`);
+    else if (silent.length) record(item, 'SILENT', silent.join('; ') + via);
+    else if (input) record(item, 'PASS', `a form input: its value goes with "${input}"${via}`);
+    else if (!did) record(item, 'DEAD', `no request, no change, no navigation, no toast${via}`);
+    else record(item, 'PASS', (bad.length ? `failure shown: ${after.toastText || bad.join('; ')}` : '') + (bad.length ? via : why));
+    // Back to the page if the control left it; dismiss toasts so the next control is judged alone.
+    if (leftPage()) await open();
+    await page.evaluate(() => document.querySelectorAll('[data-toast]').forEach((t) => t.remove())).catch(() => {});
+    await page.keyboard.press('Escape').catch(() => {});
+    return true;
+  };
+
   for (let round = 0; round < 8 && actions < opts.maxActions; round++) {
-    const all = representatives(order(await page.evaluate(inventory)));
-    for (const i of all) if (!seen.has(i.pattern)) seen.set(i.pattern, i);
+    const all = representatives(order(await look()));
+    note(all);
     const fresh = all.filter((i) => !done.has(i.pattern) && !i.disabled);
     if (!fresh.length) break;
     for (const item of fresh) {
       if (actions++ >= opts.maxActions) break;
-      if (item.kind === 'link') {
-        done.add(item.pattern);
-        if (item.external || !item.href || /^(javascript|mailto):/.test(item.href)) { record(item, 'SKIP', item.external ? 'another site' : 'not a page'); continue; }
-        const target = item.href.split('#')[0];
-        if (target === url || target === url + '/' || item.href.includes('#')) { record(item, 'PASS', 'in-page anchor'); continue; }
-        const r = await page.request.get(target).catch((e) => ({ status: () => `error ${e.message}` }));
-        record(item, typeof r.status() === 'number' && r.status() < 400 ? 'PASS' : 'FAIL', `GET ${target.slice(base.length)} ${r.status()}`);
-        continue;
-      }
-      // The page may have redrawn or been reopened since the inventory: stamp the keys again, and
-      // find the control by its pattern when its exact key (a row's values) changed meanwhile.
-      const now = await page.evaluate(inventory);
-      const hit = now.find((i) => i.key === item.key) || now.find((i) => i.pattern === item.pattern);
-      if (!hit || hit.disabled) continue; // gone or disabled for now: a later round may reach it
-      done.add(item.pattern);
-      // By id when it has one (a redraw keeps the id, not the stamp), else by the stamp just set.
-      const el = page.locator(hit.selector || `[data-crawl-key="${hit.key.replace(/"/g, '\\"')}"]`).first();
-      const before = await page.evaluate(() => ({ html: document.body.innerHTML.length + ':' + document.body.innerHTML.slice(-2000), toasts: document.querySelectorAll('[data-toast]').length, focus: document.activeElement?.outerHTML.slice(0, 200), url: location.href }));
-      const req0 = requests;
-      try {
-        if (item.kind === 'field') await el.fill(await el.evaluate(sample), { timeout: 3000 }).then(() => el.press('Enter').catch(() => {}));
-        else if (item.kind === 'select') {
-          const values = await el.evaluate((s) => [...s.options].filter((o) => !o.disabled).map((o) => o.value));
-          if (values.length < 2) { record(item, 'SKIP', 'one option: nothing to choose'); continue; }
-          await el.selectOption(values.find((v) => v !== (values[0] ?? '')) ?? values[0], { timeout: 3000 });
-        } else if (item.kind === 'check') {
-          // A Flowbite toggle hides its input (sr-only) under a label: press the label, as a person does.
-          const box = await el.boundingBox();
-          if (box && box.width <= 2) await page.locator(`label:has(${hit.selector || `[data-crawl-key="${hit.key}"]`})`).first().click({ timeout: 3000 });
-          else await el.click({ timeout: 3000 });
-        }
-        else await el.click({ timeout: 3000 });
-      } catch (e) { record(item, 'FAIL', `could not ${item.kind}: ${e.message.split('\n')[0]}`); continue; }
-      await page.waitForTimeout(opts.settle);
-      const after = await page.evaluate(() => ({ html: document.body.innerHTML.length + ':' + document.body.innerHTML.slice(-2000), toasts: document.querySelectorAll('[data-toast]').length, toastText: [...document.querySelectorAll('[data-toast="red"]')].map((t) => t.textContent).join(' | '), focus: document.activeElement?.outerHTML.slice(0, 200), url: location.href, text: document.body.innerText }));
-      const bad = [...new Set(failed.splice(0))];
-      const silent = [...new Set(await unshown(bad, before.toasts))];
-      const did = requests > req0 || after.html !== before.html || after.url !== before.url || after.focus !== before.focus || after.toasts !== before.toasts;
-      if (errors.length) record(item, 'FAIL', `page error: ${errors.splice(0).join('; ')}`);
-      else if (silent.length) record(item, 'SILENT', silent.join('; '));
-      else if (!did) record(item, 'DEAD', 'no request, no change, no navigation, no toast');
-      else record(item, 'PASS', bad.length ? `failure shown: ${after.toastText || bad.join('; ')}` : '');
-      // Back to the page if the control left it; dismiss toasts so the next control is judged alone.
-      if (after.url.split('#')[0] !== url.split('#')[0]) await open();
-      await page.evaluate(() => document.querySelectorAll('[data-toast]').forEach((t) => t.remove())).catch(() => {});
-      await page.keyboard.press('Escape').catch(() => {});
+      if (item.kind === 'link') await checkLink(item);
+      else await drive(item);
     }
   }
+
+  // Preconditions. A control still waiting (disabled, or offered once and gone) may need another
+  // one first: a session started before its Step, a query run before its chart's axes, a run
+  // streaming before its Stop. Each control already driven, and each link into this same page (a
+  // query link the page runs in place), is pressed again, one at a time, as a possible enabler; a
+  // waiting control enabled meanwhile, even for a moment, is driven at once and judged as any
+  // other, its verdict naming what enabled it. Controls that end something are never enablers.
+  const waiting = () => [...seen.keys()].filter((k) => !done.has(k));
+  const samePage = (i) => i.kind === 'link' && !i.external && i.href && pathOf(i.href) === home && !!new URL(i.href).search;
+  let budget = opts.maxEnablers;
+  // From the page as it loads: the rounds' sample values replaced the page's own (a search for
+  // "crawl" finds nothing to tick), and its defaults are what a person starts from.
+  if (waiting().length) await open();
+  failed.length = 0;
+  for (let pass = 0; pass < 3 && waiting().length && budget > 0; pass++) {
+    let progress = false;
+    const links = representatives(await look()).filter(samePage);
+    // Nearest first: how far apart an enabler and a waiting control sit, by their closest shared
+    // ancestor with an id (sort is stable, so links and the driving order break ties).
+    const wanted = waiting().map((k) => seen.get(k).scope || []);
+    const distance = (e) => Math.min(Infinity, ...(e.scope || []).flatMap((id, i) => wanted.map((w) => (w.includes(id) ? i + w.indexOf(id) : Infinity))));
+    const enablers = [...links, ...driven.filter((d, n) => driven.findIndex((x) => x.pattern === d.pattern) === n)]
+      .filter((e) => !ENDING.test(e.label)).map((e) => [distance(e), e]).sort((a, b) => a[0] - b[0]).map(([, e]) => e);
+    for (const en of enablers) {
+      if (!waiting().length || budget-- <= 0) break;
+      const now = await look();
+      const hit = now.find((i) => i.key === en.key) || now.find((i) => i.pattern === en.pattern);
+      if (!hit || hit.disabled) continue;
+      try { await act(en, hit, locate(hit)); } catch { continue; }
+      failed.length = 0; // the enabler was judged when it was driven; its answers are not the next control's
+      // Poll while the enabler's effect lasts; whatever it enabled is driven, and so is whatever
+      // that enabled in turn (a search's rows, a row's tick, then Download selected).
+      for (let t0 = Date.now(); Date.now() - t0 < 2 * opts.settle && !leftPage();) {
+        const inv = representatives(order(await look()));
+        note(inv);
+        const ready = inv.filter((i) => !done.has(i.pattern) && !i.disabled);
+        if (!ready.length) { await page.waitForTimeout(50); continue; }
+        let drove = false;
+        for (const r of ready) {
+          // The enabler's own answers (a 503 it showed as a toast) are not the next control's.
+          failed.length = 0;
+          const ok = r.kind === 'link' ? (await checkLink(r), true) : await drive(r, `enabled by ${en.label || en.pattern}`);
+          drove ||= ok;
+        }
+        progress ||= drove;
+        if (!drove) break;
+        t0 = Date.now();
+      }
+      failed.length = 0;
+      errors.length = 0;
+      if (leftPage()) await open();
+      await page.evaluate(() => document.querySelectorAll('[data-toast]').forEach((t) => t.remove())).catch(() => {});
+    }
+    if (!progress) break;
+  }
+
+  // A last look from the page as it loads, once more: what an earlier action started may have ended
+  // meanwhile (a service stopping at its next operation enables Start again), and a layer an
+  // enabler left open (a maximized card) no longer hides the rest.
+  if (waiting().some((k) => seen.get(k).kind !== 'link')) {
+    await open();
+    await page.waitForTimeout(opts.settle);
+    failed.length = 0;
+    for (const r of representatives(order(await look()))) {
+      if (!done.has(r.pattern) && !r.disabled && seen.has(r.pattern) && r.kind !== 'link') await drive(r, 'enabled on opening the page again');
+    }
+    if (leftPage()) await open();
+  }
   for (const [pattern, i] of seen) {
-    if (!done.has(pattern)) record(i, 'UNREACHED', i.disabled ? 'disabled, and no other control enabled it' : 'offered, then gone before it could be driven');
+    if (done.has(pattern)) continue;
+    // A link needs only its address, kept from when it was offered (a filtered row since redrawn).
+    if (i.kind === 'link') { await checkLink(i); continue; }
+    const now = await look().catch(() => []);
+    const hit = now.find((x) => x.key === i.key) || now.find((x) => x.pattern === pattern);
+    const why = hit?.why || reasons.get(pattern);
+    if (why) record(i, 'BLOCKED', `disabled: ${why}`);
+    else record(i, 'UNREACHED', i.disabled ? 'disabled, and no other control enabled it' : 'offered, then gone before it could be driven');
   }
   const vendor = await page.evaluate(() => [...document.querySelectorAll('[data-vendor]')].map((v) => v.dataset.vendor)).catch(() => []);
   for (const v of new Set(vendor)) record({ key: `(vendor ${v})`, pattern: `(vendor ${v})`, label: '', kind: 'vendor' }, 'SKIP', `${v}'s own controls; the page itself is proven by its page check`);
+  // Leave the page as a person does, so it says goodbye (pagehide: Scripts stops its debug session)
+  // before the tab closes; a closed tab may never run it, and paused sessions filled the server's slots.
+  await page.goto('about:blank').catch(() => {});
+  await page.waitForTimeout(300);
   await page.close();
   return results;
+}
+
+/** Why the panel at `panel` is not a disposable stack of its own, or null when it is: another
+    instance in its registry, or another store beside its own. */
+export async function isolation(panel, get = (u) => fetch(u).then((r) => r.json())) {
+  const status = await get(`${panel}/api/status`).catch((e) => ({ error: e.message }));
+  if (status.error || !('store' in status)) return `${panel}/api/status does not answer (${status.error || 'no store field'})`;
+  if (typeof status.store === 'string' && status.store !== 'off') {
+    const dir = path.dirname(status.store);
+    const others = (fs.existsSync(dir) ? fs.readdirSync(dir) : []).filter((f) => f.endsWith('.duckdb') && path.join(dir, f) !== status.store);
+    if (others.length) return `the panel's store directory ${dir} holds ${others.length} other store(s) (${others.slice(0, 3).join(', ')}…); start the stack with PRISMATIC_STORE_DIR=<an empty scratch dir>`;
+  }
+  const seen = await get(`${panel}/api/instances`).catch((e) => ({ error: e.message }));
+  if (!Array.isArray(seen.instances)) return `${panel}/api/instances does not answer (${seen.error || 'no instances'})`;
+  const same = (u) => String(u || '').replace('localhost', '127.0.0.1').replace(/\/$/, '') === panel.replace('localhost', '127.0.0.1');
+  const others = seen.instances.filter((i) => !(i.kind === 'panel' ? same(i.url) : same(i.via)));
+  if (others.length) return `the panel's registry ${seen.registry} lists ${others.map((i) => i.name || i.url || i.endpoint).join(', ')} beside this stack; start it with PRISMATIC_MCP_REGISTRY=<an empty scratch dir>`;
+  return null;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
   const argv = process.argv.slice(2);
   const opt = (n) => (argv.includes(n) ? argv[argv.indexOf(n) + 1] : '');
-  const valued = new Set([opt('--hub'), opt('--json'), opt('--max-actions'), opt('--settle')].filter(Boolean));
+  const valued = new Set([opt('--hub'), opt('--json'), opt('--max-actions'), opt('--settle'), opt('--only')].filter(Boolean));
+  // --only "panel /scripts,hub /" crawls those pages alone (while fixing one); every other page is
+  // NOTRUN, so a partial crawl never reports PASS.
+  const only = opt('--only') ? opt('--only').split(',').map((x) => x.trim()) : null;
   const panel = (argv.find((a) => !a.startsWith('--') && !valued.has(a)) || '').replace(/\/$/, '');
   const hub = opt('--hub').replace(/\/$/, '');
   if (!panel) { console.error('usage: mcp-ui-crawl-check <panel-url> [--hub <hub-url>] [--json FILE] [--max-actions N]'); process.exit(2); }
-  const opts = { maxActions: Number(opt('--max-actions')) || 300, settle: Number(opt('--settle')) || 600 };
+  const opts = { maxActions: Number(opt('--max-actions')) || 300, settle: Number(opt('--settle')) || 600, maxEnablers: 80, linkTimeout: 30000 };
   // The crawl presses everything, and the hub's controls act on every instance it sees: refuse a hub
   // that sees any instance but the given panel (a game someone is playing must never be crawled).
   if (hub) {
@@ -232,6 +494,13 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(im
       process.exit(2);
     }
   }
+  // The panel itself must be alone as well. Its discovery registry may list only this stack (the
+  // Mesh and cluster pages act on every instance it lists), and its store directory may hold only
+  // its own store: GET /api/calibration reads every store in that directory (and asks the running
+  // panel that holds a locked one), and the crawl's POST /api/calibration would publish a reading of
+  // this throwaway game into the stores every later calibrated bot reads.
+  const isolated = await isolation(panel);
+  if (isolated) { console.error(`refused: ${isolated}`); process.exit(2); }
   const { chromium } = createRequire(path.join(here, 'mcp-panel', 'package.json'))('playwright-core');
   const browser = await chromium.launch({ executablePath: CHROME, headless: true });
   const results = [];
@@ -239,14 +508,19 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(im
     for (const p of shellPages()) {
       const base = p.app === 'hub' ? hub : panel;
       if (!base) { console.log(`NOTRUN ${p.app} ${p.href}: no --hub given`); results.push({ page: `${p.app} ${p.href}`, key: '(load)', verdict: 'NOTRUN' }); continue; }
+      if (only && !only.includes(`${p.app} ${p.href}`)) { console.log(`NOTRUN ${p.app} ${p.href}: not in --only`); results.push({ page: `${p.app} ${p.href}`, key: '(load)', verdict: 'NOTRUN' }); continue; }
       results.push(...await crawlPage(browser, base, p, opts));
     }
   } finally { await browser.close(); }
   const tally = results.reduce((t, r) => ({ ...t, [r.verdict]: (t[r.verdict] || 0) + 1 }), {});
-  const driven = results.filter((r) => r.verdict !== 'SKIP');
+  // SKIP (another site, one option) and BLOCKED (disabled, with the reason the page shows) are not
+  // driven, and each is listed with its reason; every other verdict but PASS fails the crawl.
+  const driven = results.filter((r) => !['SKIP', 'BLOCKED'].includes(r.verdict));
   const pass = driven.filter((r) => r.verdict === 'PASS');
   if (opt('--json')) fs.writeFileSync(opt('--json'), JSON.stringify({ at: new Date().toISOString(), panel, hub, tally, results }, null, 2));
   const bad = driven.length - pass.length;
+  const blocked = results.filter((r) => r.verdict === 'BLOCKED');
+  if (blocked.length) console.log(`not driven, with the reason the page gives:\n${blocked.map((r) => `  ${r.page}  ${r.pattern}: ${r.detail}`).join('\n')}`);
   console.log(`${bad ? 'FAIL' : 'PASS'} mcp-ui-crawl-check: ${pass.length}/${driven.length} control patterns pass on ${new Set(results.map((r) => r.page)).size} pages (${Object.entries(tally).map(([k, v]) => `${v} ${k}`).join(', ')})`);
   process.exit(bad ? 1 : 0);
 }

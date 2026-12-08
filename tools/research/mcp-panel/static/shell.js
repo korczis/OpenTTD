@@ -64,11 +64,15 @@
   /** A Flowbite toast in the corner (#toasts, made on the first one): what a control did, or why it failed. Errors
    *  stay until dismissed; the rest go after 6 s. The toast carries data-toast="<tone>", which the
    *  generic browser crawl reads (tools/research/mcp-ui-crawl-check). */
+  const TOASTS = 5;
   function notify(text, tone = 'red') {
     if (typeof document === 'undefined' || !document.body) return;
     let box = document.getElementById('toasts');
     if (!box) {
-      document.body.insertAdjacentHTML('beforeend', '<div id="toasts" aria-live="polite" class="fixed bottom-4 end-4 z-50 flex flex-col gap-2 w-[calc(100%-2rem)] max-w-sm"></div>');
+      // Pinned to the corner and scrolling inside the screen, so every Dismiss stays in reach. The
+      // crawl found it off the screen (2026-11-22): app.css had been built before bottom-4/end-4
+      // were used, so the box sat at the end of the page on every page but the overview.
+      document.body.insertAdjacentHTML('beforeend', '<div id="toasts" aria-live="polite" class="fixed bottom-4 end-4 z-50 flex flex-col gap-2 w-[calc(100%-2rem)] max-w-sm max-h-[85vh] overflow-y-auto"></div>');
       box = document.getElementById('toasts');
     }
     const t = document.createElement('div');
@@ -78,6 +82,9 @@
     t.innerHTML = `<span class="${UI.badge} ${TONE[tone] || TONE.gray}">${tone === 'red' ? 'error' : 'ok'}</span><div class="text-sm min-w-0 break-words">${esc(text)}</div><button type="button" aria-label="Dismiss" class="ms-auto -mx-1.5 -my-1.5 p-1.5 rounded-lg text-gray-400 hover:text-gray-900 hover:bg-gray-100 dark:hover:text-white dark:hover:bg-gray-700">&times;</button>`;
     t.querySelector('button').onclick = () => t.remove();
     box.append(t);
+    // At most TOASTS at once, the oldest going first: errors stay until dismissed, so a page whose
+    // every poll fails would otherwise pile them up without end.
+    while (box.children.length > TOASTS) box.firstElementChild.remove();
     if (tone !== 'red') setTimeout(() => t.remove(), 6000);
   }
   /** Where a failure is shown: a toast, or, for a page that writes the state into an element itself
@@ -192,7 +199,14 @@
       });
     }, every);
   }
-  const KIT = Object.freeze({ esc, $, api, notify, image, liveImage });
+  /** A request that outlives the page (navigator.sendBeacon), for what a page says as it goes away:
+   *  the Scripts page stops its own debug session, which the server would otherwise keep paused in
+   *  one of its few slots. Nobody is left to see the answer; false when the browser would not queue it. */
+  function beacon(path, body) {
+    if (typeof navigator === 'undefined' || !navigator.sendBeacon) return false;
+    return navigator.sendBeacon(path, new Blob([JSON.stringify(body)], { type: 'application/json' }));
+  }
+  const KIT = Object.freeze({ esc, $, api, notify, image, liveImage, beacon });
   /** The frame every page's <main> gets: under the navbar, beside the sidebar, one gutter. It fills
    *  the width beside the sidebar at every size: a cap (max-w-screen-2xl) left a third of a 2560 px
    *  screen empty, and the cards and grids already wrap by their own breakpoints. */

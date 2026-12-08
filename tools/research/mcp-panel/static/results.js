@@ -226,7 +226,7 @@ async function scoreboardCard() {
         <div class="${UI.cardHeadTitle}"><h2 class="${UI.cardTitle}">Landing page scoreboard ${badge}</h2>
         <p class="mt-2 ${UI.cardSub}">README.md's scoreboard, derived from research/results by tools/research/readme-scoreboard; every duel regenerates it, commit and push stay yours</p></div>
         <div class="flex items-center gap-2"><a href="/docs#/default/scoreboardWrite" class="text-sm text-primary-600 hover:underline dark:text-primary-500">API</a>
-        <button id="sb-write" type="button" class="${UI.primary}"${stale ? '' : ' disabled'}>Regenerate README</button></div></div>
+        <button id="sb-write" type="button" class="${UI.primary}"${stale ? '' : ' disabled data-unavailable="README current"'}>Regenerate README</button></div></div>
       <dl class="grid gap-3 grid-cols-2 lg:grid-cols-4">
         ${stat('Best run (planned)', whole.format(b.planned), `vs ${whole.format(b.unplanned)} unplanned`, '/result/' + b.name)}
         ${stat('Planned bot won', `${d.wins} of ${d.duels}`, 'every recorded duel')}
