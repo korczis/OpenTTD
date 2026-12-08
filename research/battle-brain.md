@@ -191,6 +191,28 @@ so that CmdLevelLand stops before the reserve. It turned the year-one bust of `g
 steep-site busts, which the brain's target already clamps at `BRAIN_SHARE_FLOOR`, so the brain needs
 neither a cut nor a rebase for it.
 
+No arena edition ran between `ac8bc71d06` (#46, rich growth with its air lifts, default on) and
+`c560f5565f` (#68, `rich_air=0`): the tournament was paused from 06:02 to past both merges on
+2026-11-22. #46 as merged replayed at -29.2% against `fced659668` (8 matches); with #68, master
+`c5bf32182a` replays at -1.8% geometric against `c86fbd1ccb`, the last master before #46 (24 matches,
+14 up and 10 down, 0.56 to 1.51). That is within replay noise, so #46 plus #68 needs neither a cut nor
+a rebase of its own. The rebase pending from `fced659668` (rail_len=4 and TrainsOf, +5.7% over 8
+matches against `386b0bf3b5`) still applies once the arena resumes: older rows by 1/1.057, with the
+`5e5b9f93` cut kept.
+
+Master `5cc9cdbf8d` then merged three bot changes: #213 (a rail search that cannot find its line
+stops within its distance's budget), #163 (ship routes, off by default) and #217 (a road depot's exit
+always leads onto the route). Together they replay at +11.8% geometric against `c5bf32182a` over the
+same 24 matches (19 up and 5 down, 0.73 to 1.88). #213 alone (`3e4ec154ff`) carries it: +14.4% against
+`c5bf32182a` (17 up), and #163 with #217 on top replays at -2.3% (14 up), within noise. A rail search
+that ran most of a game year left the bot's money and its other plans idle for that year. That step is large enough to need a rebase of its
+own when the arena resumes: rows played before `5cc9cdbf8d` by 1/1.118, on top of the 1/1.057 for rows
+before `fced659668`.
+
+Master `6333347512` (#232: a second track is no longer refused for a cost its search only estimated;
+two companies no longer build from the same producer; air income logged per aircraft) replays at
+-1.0% against `5cc9cdbf8d` (24 matches, 12 up), within noise: no rebase of its own.
+
 ### Why trust-region parents need four rows
 
 In edition `eb9cae38` the safe pick `g241.brainSafe` finished last on seed 199435860. The four other
@@ -264,8 +286,8 @@ flowchart LR
 3. **Stages** run in chain order. Each gets `params.common` merged under its own params. It sees
    every earlier proposal in `ctx.proposed`, so it can refine one or veto it. A stage that fails,
    is missing, or has a name that is not letters, digits and `_` is noted, and the chain goes on.
-   Stages are resolved by name (`import "policy/" + name`), so a new file in `policy/` can be used
-   from the chain without changing the runner.
+   Stages are resolved by name (`` import `policy/${name}` ``), so a new file in `policy/` can be
+   used from the chain without changing the runner.
 4. **Merge.** `first`: the earliest stage to propose a setting sets it. `priority` (the default):
    the highest `params.<stage>.priority` sets it, and a tie goes to the later stage. A veto from any
    stage drops the setting for the round.
@@ -297,14 +319,14 @@ any script):
            "params": {"rich": {"steps_max": 1}, "common": {"idle_budgets": 5}}}}
 ```
 
-**Hot reload and its limit.** The panel restarts a service within a second
-(`/api/services` `reload_every_ms`) when its own file or a top-level library it imports changes. It
-does not watch `policy/` today: the watcher stamps only import names without a `/`
-(`panel_scripts.rs` `stamps` → `path_of`), and the host's module resolver caches each module for
-the run. So an edit under `policy/` takes effect at the service's next start (stop and start it, or
-save `prismatic_tune.rhai`). A change to `policy.chain` takes effect at the next round. The
-library's parse test, `every_script_of_the_library_parses`, reads only the top-level folder, so it
-does not cover `policy/` either.
+**Hot reload.** The panel restarts a service within a second (`/api/services` `reload_every_ms`)
+when its own file or any library it imports changes, a library in a subdirectory included
+(`import "policy/lib"`). A template import (`` import `policy/${name}` ``) makes every script under
+the directory of its literal prefix a dependency, so an edit of any stage reloads the runner. The
+directories come from the tree (`panel_scripts.rs` `scripts_under`, `template_dirs_of`), not from
+a list of names; a stage file added to `policy/` is watched from the service's next start. A change
+to `policy.chain` takes effect at the next round. The library's parse test,
+`every_script_of_the_library_parses`, walks the library recursively, so `policy/` is parsed too.
 
 Verified offline on 2026-11-22: every file parsed (`mcp-rhai --panel http://127.0.0.1:9`), and a
 harness ran the runner's pure ctx builder, chain and merge on live GET data (company 0, 15.9× behind

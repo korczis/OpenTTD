@@ -119,7 +119,7 @@ pub fn bridge_companies(companies: &Value, vehicles: &Value) -> Value {
         e.1 += v.get("profit_last_year").and_then(Value::as_i64).unwrap_or(0);
         e.2 += v.get("profit_this_year").and_then(Value::as_i64).unwrap_or(0);
     }
-    let list = companies.pointer("/data/companies").or_else(|| companies.get("companies")).and_then(Value::as_array).cloned().unwrap_or_default();
+    let list = crate::battlebrain_contract::company_list(companies);
     Value::Array(list.into_iter().map(|c| {
         let id = c.get("id").and_then(Value::as_i64).unwrap_or(-1);
         let (counts, last, this) = per.remove(&id).unwrap_or_default();
@@ -206,8 +206,26 @@ pub fn last() -> (u64, Option<Observation>) {
     (g.0, g.1.clone())
 }
 
+/// What a live decision needs of the game (`game_time`, `apply_live`): the panel's Game, and in
+/// the tests a game the test scripts, so every refusal and every answer of `apply_live` is run.
+pub trait LiveGame {
+    fn resource(&self, uri: &str) -> Result<Value, String>;
+    fn tool(&self, name: &str, arguments: Value) -> Result<Value, String>;
+    fn tool_names(&self) -> std::collections::HashSet<String>;
+    fn event(&self, kind: &str, text: &str);
+    fn plan(&self, kind: &str, data: Value) -> Option<u64>;
+}
+
+impl LiveGame for Arc<Game> {
+    fn resource(&self, uri: &str) -> Result<Value, String> { Game::resource(self, uri) }
+    fn tool(&self, name: &str, arguments: Value) -> Result<Value, String> { Game::tool(self, name, arguments) }
+    fn tool_names(&self) -> std::collections::HashSet<String> { Game::tool_names(self) }
+    fn event(&self, kind: &str, text: &str) { Game::event(self, kind, text) }
+    fn plan(&self, kind: &str, data: Value) -> Option<u64> { Game::plan(self, kind, data) }
+}
+
 /// The game's tick and date now (openttd://game/state).
-pub fn game_time(g: &Arc<Game>) -> Result<(i64, Value), String> {
+pub fn game_time<G: LiveGame>(g: &G) -> Result<(i64, Value), String> {
     let st = g.resource("openttd://game/state")?;
     let tick = st.get("game_tick").and_then(Value::as_i64).ok_or("openttd://game/state has no game_tick")?;
     Ok((tick, st.get("game_date").cloned().unwrap_or(Value::Null)))
@@ -534,6 +552,15 @@ pub fn approval_label(by: &Value) -> String {
     }
 }
 
+/// The channel of an approval the panel did not give: the decision record's `approved_via` when
+/// the game server names one, else "outside the panel" (a server that predates the field).
+fn outside_channel(decision: &Value) -> Value {
+    match decision.get("approved_via").and_then(Value::as_str).filter(|v| !v.is_empty()) {
+        Some(via) => json!({"channel": via}),
+        None => json!({"channel": "outside the panel"}),
+    }
+}
+
 /// Apply one decision record of openttd://decisions to the open steps it belongs to (by its
 /// approval_id): the step takes the decision's id and, once final, its verdict's state.
 pub fn settle(open: &mut Open, decision: &Value) {
@@ -541,8 +568,10 @@ pub fn settle(open: &mut Open, decision: &Value) {
     for s in open.steps.iter_mut() {
         if s.get("approval_id").and_then(Value::as_u64) != Some(approval) { continue; }
         s["decision_id"] = decision.get("decision_id").cloned().unwrap_or(Value::Null);
-        // How its approval was given: by the panel (api or auto-approve), else outside it (the game's console).
-        s["approved_by"] = approver(approval as i64).unwrap_or_else(|| json!({"channel": "outside the panel"}));
+        // How its approval was given: by the panel (api or auto-approve), else outside it. The game
+        // server names that channel itself (`approved_via`: "console", "chat client 3 company 0"),
+        // so a step approved in the game's chat says so rather than a vague "outside the panel".
+        s["approved_by"] = approver(approval as i64).unwrap_or_else(|| outside_channel(decision));
         if let Some(state) = decision.get("verdict").and_then(Value::as_str).and_then(verdict_state) {
             s["state"] = json!(state);
             s["verdict"] = decision["verdict"].clone();
@@ -558,7 +587,7 @@ pub fn outcome_event(open: &Open, expired: bool) -> Value {
     panel_events::plan("prismatic.directive_outcome", json!({"directive_seq": open.seq}),
                        json!({"url": open.url, "directive_seq": open.seq}), &panel_events::Stored::Fallback(String::new()),
                        json!({"outcome": result, "steps": open.steps,
-                              "why": if expired { "no verdict within an hour: denied, expired or never resubmitted" } else { "every step has the game's verdict" }}))
+                              "why": if expired { "no verdict within an hour: the approval expired or was denied before the game carried it out" } else { "every step has the game's verdict" }}))
 }
 
 /// A decision record seen (decision.recorded or decision.updated): the outcome of every open
@@ -691,10 +720,29 @@ pub fn decision_gate(raw: &Value, key: Option<&str>, today: Option<&str>) -> Res
     }
 }
 
-/// Apply a live decision (I0117): its company must be an AI company now, the game must offer
-/// openttd.ai.set_settings, and every setting goes under one approval that expires with the
-/// decision. Recorded as plan.directive like every directive.
-fn apply_live(g: &Arc<Game>, url: &str, raw: &Value, d: &Directive, ignored: &[String], key: Option<&str>) -> Result<(u16, Value), String> {
+/// Why a live decision may not be applied to the world as it is now (empty: it may), with each
+/// refusal's outcome code. The live path's counterpart of `freshness`, on the same helpers
+/// (`identities` here, `game_time` for `now_tick`): the game's clock must not be behind the
+/// snapshot the decision was made on (`snapshot_tick`), or the game is another world or an earlier
+/// save reloaded; and the company must be an AI company now.
+pub fn live_world(block: &Value, now_tick: i64, companies: &Value, company: i64) -> Vec<(&'static str, String)> {
+    let mut why = Vec::new();
+    match block.get("snapshot_tick").and_then(Value::as_i64) {
+        Some(t) if now_tick >= t => {}
+        Some(t) => why.push(("world_changed", format!("the game is at tick {now_tick}, behind the snapshot the decision was made on (tick {t}): another world, or an earlier save reloaded"))),
+        None => why.push(("world_changed", "the decision names no snapshot_tick, so the world it was made for cannot be checked".to_string())),
+    }
+    if !identities(companies).iter().any(|(id, ai)| *id == company && *ai) {
+        why.push(("not_an_ai_company", format!("company {company} is not an AI company now")));
+    }
+    why
+}
+
+/// Apply a live decision (I0117): after decision_gate, the world is checked first (`live_world`:
+/// not behind the decision's snapshot, the company an AI company now), then the stale date in game
+/// time, then that the game offers openttd.ai.set_settings; only then does every setting go under
+/// one approval that expires with the decision. Recorded as plan.directive like every directive.
+fn apply_live<G: LiveGame>(g: &G, url: &str, raw: &Value, d: &Directive, ignored: &[String], key: Option<&str>) -> Result<(u16, Value), String> {
     let refuse = |status: u16, outcome: &str, why: String| -> Result<(u16, Value), String> {
         g.event("ai", &format!("Battlebrain's live decision ({url}) is not applied: {why}"));
         let errors = vec![why.clone()];
@@ -704,19 +752,19 @@ fn apply_live(g: &Arc<Game>, url: &str, raw: &Value, d: &Directive, ignored: &[S
         Ok((status, json!({"error": why, "called_url": url, "raw_response": raw})))
     };
     let Some(company) = d.company_id else { return refuse(422, "invalid_decision_block", "a live decision names its company_id".into()) };
-    let companies = g.resource("openttd://companies")?;
-    let list = companies.get("companies").or_else(|| companies.get("data")).cloned().unwrap_or(companies.clone());
-    let is_ai = list.as_array().into_iter().flatten().any(|c| c["id"].as_i64() == Some(company) && c["is_ai"] == true);
-    if !is_ai {
-        return refuse(409, "not_an_ai_company", format!("company {company} is not an AI company now"));
-    }
-    if !g.tool_names().contains("openttd.ai.set_settings") {
-        return refuse(409, "no_atomic_apply", "this game offers no openttd.ai.set_settings, so the decision cannot be applied under one approval".into());
-    }
     let (now_tick, today) = game_time(g)?;
+    let companies = g.resource("openttd://companies")?;
+    let list = Value::Array(crate::battlebrain_contract::company_list(&companies));
+    let world = live_world(&raw["decision"], now_tick, &list, company);
+    if let Some((outcome, _)) = world.first() {
+        return refuse(409, outcome, world.iter().map(|w| w.1.clone()).collect::<Vec<_>>().join("; "));
+    }
     let Some(expires) = today.as_str().and_then(|t| live_expiry(now_tick, t, raw["decision"]["valid_until"].as_str().unwrap_or_default())) else {
         return refuse(409, "stale_decision", "the decision's stale date has passed or the game's date cannot be read".into());
     };
+    if !g.tool_names().contains("openttd.ai.set_settings") {
+        return refuse(409, "no_atomic_apply", "this game offers no openttd.ai.set_settings, so the decision cannot be applied under one approval".into());
+    }
     let settings: serde_json::Map<String, Value> = d.settings.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
     let steps = vec![step(format!("company {company}: {} setting(s) under one approval, expiring at tick {expires}", settings.len()),
         g.tool("openttd.ai.set_settings", json!({"company": company, "settings": settings, "expires_tick": expires})))];
@@ -843,13 +891,58 @@ mod tests {
         let s = "planned_freight_only=1,fr_from=41,fr_to=1,fr_cargo=1";
         let block = json!({"schema": "battlebrain-decision/v2", "decision": format!("bb:{}", "1".repeat(64)),
             "snapshot_digest": format!("sha256:{}", "2".repeat(64)), "idempotency_key": "k", "policy": "freight-margin@2",
-            "valid_until": "1963-03-24", "mode": "live", "settings_digest": crate::battlebrain_contract::settings_digest(s)});
+            "valid_until": "1963-03-24", "mode": "live", "settings_digest": crate::battlebrain_contract::settings_digest(s), "snapshot_tick": 74000});
         assert!(decision_gate(&json!({"company_id": 0, "settings": s, "decision": block}), Some("k"), Some("1963-03-01")).is_ok());
         let swapped = json!({"company_id": 0, "settings": "planned_freight_only=1,fr_from=29,fr_to=34,fr_cargo=1", "decision": block});
         assert_eq!(decision_gate(&swapped, Some("k"), Some("1963-03-01")).unwrap_err().1, "payload_mismatch");
         assert_eq!(decision_gate(&json!({"company_id": 0, "settings": "fr2_from=7,aggressiveness=50"}), None, None).unwrap_err().1, "fr_needs_decision");
         assert!(decision_gate(&json!({"company_id": 0, "settings": "aggressiveness=50,planned_freight_only=0"}), None, None).is_ok(), "rollback and other settings need no block");
         assert!(is_freight_slot_setting("fr16_cargo") && is_freight_slot_setting("fr_to") && !is_freight_slot_setting("freight") && !is_freight_slot_setting("frost"));
+    }
+
+    #[test]
+    fn a_live_decision_is_refused_in_a_world_behind_its_snapshot_or_without_its_ai_company() {
+        let block = json!({"snapshot_tick": 74000});
+        // apply_live reads the game's openttd://companies envelope through company_list.
+        let envelope = json!({"game_tick": 74000, "data": {"companies": [{"id": 1, "is_ai": true, "name": "A"}]}});
+        assert!(live_world(&block, 74000, &Value::Array(crate::battlebrain_contract::company_list(&envelope)), 1).is_empty());
+        assert_eq!(live_world(&block, 74000, &envelope, 1)[0].0, "not_an_ai_company", "the raw envelope is no company list");
+        let list = json!([{"id": 1, "is_ai": true, "name": "A"}, {"id": 0, "is_ai": false, "name": "Human"}]);
+        assert!(live_world(&block, 74000, &list, 1).is_empty(), "the snapshot's own tick");
+        assert!(live_world(&block, 80000, &list, 1).is_empty());
+        // An earlier save reloaded (its date may still be on or before valid_until).
+        let back = live_world(&block, 73999, &list, 1);
+        assert_eq!(back.iter().map(|w| w.0).collect::<Vec<_>>(), vec!["world_changed"]);
+        assert_eq!(live_world(&json!({}), 80000, &list, 1)[0].0, "world_changed", "no snapshot_tick, no world check, no apply");
+        assert_eq!(live_world(&block, 80000, &list, 0)[0].0, "not_an_ai_company");
+        assert_eq!(live_world(&block, 80000, &list, 7)[0].0, "not_an_ai_company");
+        assert_eq!(live_world(&block, 1, &list, 0).len(), 2, "every reason is reported");
+    }
+
+    #[test]
+    fn a_rollback_runs_the_live_path_end_to_end() {
+        // battlebrain rollback's directive passes the executor's gate with its own key and the
+        // world check, and parses as a directive; the blockless one it replaced would need an
+        // observation during the pull, which battlebrain serve never makes.
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../schema/fixtures/battlebrain/valid/snapshot.json");
+        let snap: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        let snap = snap["value"].clone();
+        let out = crate::battlebrain_contract::rollback_directive(&snap, 1, None, "test").unwrap();
+        let raw = &out["directive"];
+        let key = raw["decision"]["idempotency_key"].as_str().unwrap();
+        let today = snap["at"]["date"].as_str().unwrap();
+        assert!(decision_gate(raw, Some(key), Some(today)).is_ok(), "{:?}", decision_gate(raw, Some(key), Some(today)));
+        assert_eq!(decision_gate(raw, None, Some(today)).unwrap_err().1, "key_mismatch", "a rollback too runs once, by its key");
+        let tick = snap["at"]["tick"].as_i64().unwrap();
+        let list = json!([{"id": 1, "is_ai": true, "name": "A"}]);
+        assert!(live_world(&raw["decision"], tick + 10, &list, 1).is_empty());
+        assert_eq!(live_world(&raw["decision"], tick - 1, &list, 1)[0].0, "world_changed");
+        let (d, _) = directive(raw).unwrap();
+        assert_eq!(d.company_id, Some(1));
+        assert_eq!(d.settings[0], ("planned_freight_only".to_string(), 0));
+        assert!(d.settings[1..].iter().all(|(k, v)| is_freight_slot_setting(k) && *v == -1));
+        assert_eq!(d.settings.len(), 1 + crate::battlebrain_contract::FREIGHT_SLOTS, "every slot is cleared");
+        assert!(live_expiry(tick, today, raw["decision"]["valid_until"].as_str().unwrap()).is_some());
     }
 
     #[test]
@@ -868,7 +961,7 @@ mod tests {
         let block = |mode: &str| json!({"schema": "battlebrain-decision/v2", "decision": format!("bb:{}", "1".repeat(64)),
             "snapshot_digest": format!("sha256:{}", "2".repeat(64)), "idempotency_key": "i:3:1953-02-09:freight-line",
             "policy": "freight-margin@2", "valid_until": "1953-03-12", "mode": mode,
-            "settings_digest": crate::battlebrain_contract::settings_digest("")});
+            "settings_digest": crate::battlebrain_contract::settings_digest(""), "snapshot_tick": 85325});
         let shadow = decision_gate(&json!({"company_id": 3, "decision": block("shadow")}), k, today).unwrap_err();
         assert_eq!((shadow.0, shadow.1), (409, "shadow_refused"));
         assert!(decision_gate(&json!({"company_id": 3, "decision": block("live")}), k, today).is_ok());
@@ -889,6 +982,138 @@ mod tests {
     }
 
     use super::*;
+
+    /// A game the test scripts for `apply_live`: its companies (in the game's own envelope, as the
+    /// panel's `fake_game` serves them), tools, state and the answer of openttd.ai.set_settings,
+    /// recording every event, plan and call it is given.
+    struct Scripted {
+        companies: Result<Value, String>,
+        tools: Vec<&'static str>,
+        state: Result<Value, String>,
+        answer: Result<Value, String>,
+        events: Mutex<Vec<String>>,
+        plans: Mutex<Vec<Value>>,
+        calls: Mutex<Vec<Value>>,
+    }
+
+    impl LiveGame for Scripted {
+        fn resource(&self, uri: &str) -> Result<Value, String> {
+            if uri == "openttd://companies" { self.companies.clone() } else { self.state.clone() }
+        }
+        fn tool(&self, name: &str, arguments: Value) -> Result<Value, String> {
+            self.calls.lock().unwrap().push(json!({"name": name, "arguments": arguments}));
+            self.answer.clone()
+        }
+        fn tool_names(&self) -> std::collections::HashSet<String> {
+            self.tools.iter().map(|t| t.to_string()).collect()
+        }
+        fn event(&self, _kind: &str, text: &str) {
+            self.events.lock().unwrap().push(text.to_string());
+        }
+        fn plan(&self, _kind: &str, data: Value) -> Option<u64> {
+            let mut p = self.plans.lock().unwrap();
+            p.push(data);
+            Some(70_000 + p.len() as u64)
+        }
+    }
+
+    fn scripted() -> Scripted {
+        Scripted {
+            // prismatic_mcp_server.cpp: env["data"] = {companies}.
+            companies: Ok(json!({"game_tick": 1000, "data": {"companies": [{"id": 0, "is_ai": false}, {"id": 3, "is_ai": true}]}})),
+            tools: vec!["openttd.ai.set_settings"],
+            state: Ok(json!({"game_tick": 1000, "game_date": "1963-03-01"})),
+            answer: Ok(json!({"status": "executed", "verdict": "VERIFIED_SUCCESS"})),
+            events: Mutex::new(vec![]), plans: Mutex::new(vec![]), calls: Mutex::new(vec![]),
+        }
+    }
+
+    /// A live decision directive for `company` (None: one that names an AI to start instead), made
+    /// on a snapshot at the scripted game's tick.
+    fn live(company: Option<i64>, valid_until: &str) -> Value {
+        live_at(company, valid_until, 1000)
+    }
+
+    fn live_at(company: Option<i64>, valid_until: &str, snapshot_tick: i64) -> Value {
+        let s = "planned_freight_only=1,fr_from=41";
+        let mut raw = json!({"settings": s, "decision": {"schema": "battlebrain-decision/v2", "decision": format!("bb:{}", "1".repeat(64)),
+            "snapshot_digest": format!("sha256:{}", "2".repeat(64)), "idempotency_key": "k-live", "policy": "freight-margin@2",
+            "valid_until": valid_until, "mode": "live", "settings_digest": crate::battlebrain_contract::settings_digest(s),
+            "snapshot_tick": snapshot_tick}});
+        match company { Some(c) => raw["company_id"] = json!(c), None => raw["ai"] = json!("PrismaticAI") }
+        raw
+    }
+
+    fn run_live(g: &Scripted, raw: &Value) -> Result<(u16, Value), String> {
+        let (d, ignored) = directive(raw).unwrap();
+        apply_live(g, "http://x/decision", raw, &d, &ignored, Some("k-live"))
+    }
+
+    #[test]
+    fn a_live_decision_is_applied_under_one_expiring_approval_or_refused_with_its_reason() {
+        // Applied: one openttd.ai.set_settings call with every setting, expiring with the stale date.
+        let g = scripted();
+        let (code, out) = run_live(&g, &live(Some(3), "1963-03-02")).unwrap();
+        assert_eq!(code, 200, "{out}");
+        assert_eq!((out["applied"].clone(), out["expires_tick"].clone()), (json!("openttd.ai.set_settings"), json!(1000 + 2 * DAY_TICKS)));
+        let calls = g.calls.lock().unwrap().clone();
+        assert_eq!(calls, vec![json!({"name": "openttd.ai.set_settings", "arguments": {"company": 3, "expires_tick": 1000 + 2 * DAY_TICKS,
+                                                                                          "settings": {"planned_freight_only": 1, "fr_from": 41}}})]);
+        let plans = g.plans.lock().unwrap().clone();
+        assert_eq!((plans.len(), plans[0]["inputs"]["live"]["key"].clone()), (1, json!("k-live")));
+        assert!(g.events.lock().unwrap()[0].starts_with("Battlebrain decided (http://x/decision): company 3: 2 setting(s) under one approval"));
+        // The call fails: 502 with the step.
+        let g = Scripted { answer: Err("the game's MCP server is not reachable".into()), ..scripted() };
+        let (code, out) = run_live(&g, &live(Some(3), "1963-03-02")).unwrap();
+        assert_eq!(code, 502);
+        assert!(out["error"].as_str().unwrap().contains("not reachable"), "{out}");
+        // Each refusal: its status, its outcome in plan.directive, its sentence, and no call.
+        let refused = |g: Scripted, raw: Value, status: u16, outcome: &str| {
+            let (code, out) = run_live(&g, &raw).unwrap();
+            assert_eq!(code, status, "{outcome}: {out}");
+            assert_eq!(g.plans.lock().unwrap()[0]["choice"]["outcome"], outcome);
+            assert_eq!(g.plans.lock().unwrap()[0]["choice"]["accepted"], false);
+            assert!(g.events.lock().unwrap()[0].contains("is not applied"), "{outcome}");
+            assert!(g.calls.lock().unwrap().is_empty(), "{outcome}: nothing reaches the game");
+            out
+        };
+        refused(scripted(), live(None, "1963-03-02"), 422, "invalid_decision_block");
+        let owner = refused(scripted(), live(Some(0), "1963-03-02"), 409, "not_an_ai_company");
+        assert_eq!(owner["error"], "company 0 is not an AI company now");
+        // A game behind the decision's snapshot: another world or an earlier save reloaded.
+        let behind = refused(scripted(), live_at(Some(3), "1963-03-02", 1001), 409, "world_changed");
+        assert!(behind["error"].as_str().unwrap().contains("behind the snapshot"), "{behind}");
+        // The world is checked first (B6): before the stale date and before the game's tools.
+        refused(Scripted { tools: vec![], ..scripted() }, live_at(Some(3), "1963-02-28", 1001), 409, "world_changed");
+        let all = refused(Scripted { tools: vec![], ..scripted() }, live_at(Some(0), "1963-02-28", 1001), 409, "world_changed");
+        assert!(all["error"].as_str().unwrap().contains("; company 0 is not an AI company now"), "every reason is reported: {all}");
+        refused(Scripted { tools: vec![], ..scripted() }, live(Some(0), "1963-02-28"), 409, "not_an_ai_company");
+        // The stale date before the game's tools.
+        refused(Scripted { tools: vec![], ..scripted() }, live(Some(3), "1963-02-28"), 409, "stale_decision");
+        refused(Scripted { tools: vec!["openttd.ai.set_setting"], ..scripted() }, live(Some(3), "1963-03-02"), 409, "no_atomic_apply");
+        refused(scripted(), live(Some(3), "1963-02-28"), 409, "stale_decision");
+        refused(Scripted { state: Ok(json!({"game_tick": 1000, "game_date": null})), ..scripted() }, live(Some(3), "1963-03-02"), 409, "stale_decision");
+        // A game that cannot be read is an error, not a refusal: the caller answers it.
+        let unreadable = Scripted { companies: Err("MCP server not up yet".into()), ..scripted() };
+        assert_eq!(run_live(&unreadable, &live(Some(3), "1963-03-02")).unwrap_err(), "MCP server not up yet");
+        let no_tick = Scripted { state: Ok(json!({"game_date": "1963-03-01"})), ..scripted() };
+        assert!(run_live(&no_tick, &live(Some(3), "1963-03-02")).unwrap_err().contains("no game_tick"));
+    }
+
+    #[test]
+    fn the_panels_game_is_a_live_game_and_says_when_it_is_not_up() {
+        let args = crate::panel::parse_args(&["--bin", "/nonexistent/openttd", "--panel-port", "9"].map(String::from)).unwrap();
+        let g = Game::new(args);
+        assert_eq!(LiveGame::resource(&g, "openttd://game/state").unwrap_err(), "MCP server not up yet");
+        assert_eq!(LiveGame::tool(&g, "openttd.ai.set_settings", json!({})).unwrap_err(), "MCP server not up yet");
+        assert!(LiveGame::tool_names(&g).is_empty());
+        let since = g.bus.seq();
+        LiveGame::event(&g, "ai", "a line");
+        // A kind outside the declared table: refused before the mesh mirror (whose own test owns
+        // its environment), with a panel.server line.
+        assert!(LiveGame::plan(&g, "plan.undeclared", json!({})).is_none());
+        assert_eq!(g.bus.seq(), since + 2, "the event and the refusal are both published");
+    }
 
     fn cos(rows: &[(i64, bool, &str, i64)]) -> Value {
         Value::Array(rows.iter().map(|(id, ai, name, money)| json!({"id": id, "is_ai": ai, "name": name, "money": money})).collect())
@@ -1077,11 +1302,19 @@ mod tests {
         record_approval(4401, json!({"channel": "auto-approve"}));
         record_approval(4402, json!({"channel": "api", "declared": "korczis"}));
         let pending = |id: u64| step(format!("company 1 s{id}=1"), Ok(json!({"status": "pending_approval", "approval_id": id})));
-        let mut d = Open { seq: 9, url: "u".into(), opened: std::time::Instant::now(), steps: vec![pending(4401), pending(4402), pending(4403)] };
+        let steps = vec![pending(4401), pending(4402), pending(4403), pending(4404), pending(4405)];
+        let mut d = Open { seq: 9, url: "u".into(), opened: std::time::Instant::now(), steps };
         for id in [4401, 4402, 4403] { settle(&mut d, &json!({"approval_id": id, "decision_id": 1, "verdict": "VERIFIED_SUCCESS"})); }
+        // Approved outside the panel: the game server names the channel in `approved_via`.
+        settle(&mut d, &json!({"approval_id": 4404, "decision_id": 2, "verdict": "VERIFIED_SUCCESS", "approved_via": "chat client 3 company 0"}));
+        settle(&mut d, &json!({"approval_id": 4405, "decision_id": 3, "verdict": "VERIFIED_SUCCESS", "approved_via": ""}));
         assert_eq!(d.steps[0]["approved_by"]["channel"], "auto-approve");
         assert_eq!(d.steps[1]["approved_by"], json!({"channel": "api", "declared": "korczis"}));
-        assert_eq!(d.steps[2]["approved_by"]["channel"], "outside the panel");
+        assert_eq!(d.steps[2]["approved_by"]["channel"], "outside the panel", "a server without approved_via");
+        assert_eq!(d.steps[3]["approved_by"], json!({"channel": "chat client 3 company 0"}));
+        assert_eq!(d.steps[4]["approved_by"]["channel"], "outside the panel", "an empty approved_via names nothing");
+        assert!(outcome_event(&d, true)["choice"]["why"].as_str().unwrap().contains("expired"));
+        assert!(!outcome_event(&d, true)["choice"]["why"].as_str().unwrap().contains("resubmitted"));
         assert_eq!(approval_label(&json!({"channel": "auto-approve"})), "auto-approve, no person");
         assert_eq!(approval_label(&json!({"channel": "api", "declared": "k"})), "api, declared by k");
         assert_eq!(approval_label(&json!({"channel": "api", "declared": null})), "api, no approver declared");

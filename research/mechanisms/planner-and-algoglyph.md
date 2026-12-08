@@ -39,19 +39,45 @@ flowchart TB
   `openttd://towns` and `openttd://world/graph`, priced with the cargo payment formula cited from
   `src/economy.cpp` and vehicle speeds from `openttd://engines`. Every number is a parameter with a
   default; `?params=JSON` overrides any of them and the answer echoes the effective set.
-- **Portfolio.** A 0/1 knapsack over the best option of every candidate. AlgoGlyph's `knapsack-dp`
-  solves it when its runner is available, otherwise the same dynamic programme built in; the
-  answer names the solver.
-- **Line cost on the map** (`linecost.rs`). For the best rail candidates, AlgoGlyph's
-  `track-planning` lays the route on the game's map, ways, terrain, prices and bridges. Its money
+- **Kernels by capability** (`cargo.rs` `Kernels`, I0221). The planner never calls a kernel by
+  name. It names a capability (`portfolio-within-budget`, `rail-line-price`, `routes-by-return`),
+  and Battlebrain's matcher picks the kernel from the catalogue the runner reports
+  (`flow -- kernels` at the checkout's commit, or `mcp-plan --catalogue <file>`). The input and
+  the answer go through that kernel's adapter, and the answer must pass the adapter's domain
+  check. Each answer names its kernel and catalogue, and the plan's `kernels` keeps every match
+  decision. With no match the call is not made, and the refusal is recorded. See
+  [Battlebrain](../battlebrain/README.md#capabilities-i0098).
+- **Portfolio.** A 0/1 knapsack over the best option of every candidate. The kernel that
+  satisfies `portfolio-within-budget` (today `knapsack-dp`) solves it when there is a match and
+  its answer passes its check. Otherwise the same dynamic programme built in decides. The answer
+  names the solver, and `fallback` says why the built-in decided.
+- **Line cost on the map** (`linecost.rs`). For the best rail candidates, the kernel that
+  satisfies `rail-line-price` (today `track-planning`) lays the route on the game's map, ways, terrain, prices and bridges. Its money
   replaces the straight-line estimate; a candidate with no route loses its rail option.
 - **Transfer yards** (`yards.rs`). Before any bot builds one, the yard is proven offline: the
   better line's tiles are blocked and the second line is laid from a platform beside it.
-- **Investment** (`invest.rs`). The same facts handed to `transport-investment`, which also
-  considers routes through a hub, ranked by return on investment. The kernel prices routes from
-  the payment formula alone, so the planner's `calibration` is applied to every route it returns:
-  monthly profit scaled by the mode's ratio, the lowest one for a route of several legs, then the
-  kernel's own score and ROI recomputed (`invest.rs calibrated`).
+- **Investment** (`invest.rs`). The same facts handed to the kernel that satisfies
+  `routes-by-return` (today `transport-investment`). It also considers routes through a hub,
+  ranked by return on investment. The kernel prices routes from the payment formula alone, so the
+  planner's `calibration` is applied to every route it returns: monthly profit scaled by the
+  mode's ratio, the lowest one for a route of several legs, then the kernel's own score and ROI
+  recomputed (`invest.rs calibrated`).
+- **Producers another company holds, and one plan per company** (`cargo.rs` `rail_claims`,
+  `panel_bot.rs` `assign_producers`). The planner applies the bot's own rule (`rail.nut`
+  `ForeignRailStationAt`): a raw producer where a company has a rail station tile within 4 tiles
+  of one of the producer's tiles belongs to that company. It reads this from `openttd://map` (the
+  `S` tiles and their owners, the `I` tiles) and `openttd://map/ways` (a station tile with track).
+  `mcp-plan --for <ids>` leaves out every freight candidate whose producer a company outside
+  `<ids>` holds, before the list is cut and the best lines are priced. The plan's `claims` names
+  those producers. The panel plans every running company of its AI from one answer. Each producer
+  goes to one company only: the best producer to the lower id, the next best to the other
+  company, and so on. A producer a company holds goes to that company. The top-level settings are
+  for a company not started yet, and `bot_settings.companies` holds one plan per company.
+  Two things are inferred, not read. The game serves no industry id per tile, so an industry
+  tile counts for the industry whose location tile lies nearest north of it. It also serves no
+  raw flag, so "raw" means "produces cargo, accepts none". The sub-tropical lumber mill, a
+  processing industry that accepts nothing, therefore counts as raw. A rail waypoint counts as a
+  station. Both of these errors leave a producer out, so they make the planner more careful, not less.
 - **Action plan.** `POST /api/actionplan` turns a set of actions with dependencies into a
   validated DAG and executable steps through `action-plan`, refused if it would overdraw.
 - **Calibration** (`calibrate.rs`). Running lines with a whole year of profit are matched to the
@@ -61,11 +87,29 @@ flowchart TB
 - **Sentences** (`intent.rs`). "find the most productive coal mine" or a Czech sentence becomes a
   query: nouns from the game's own language files, orderings nearest, most productive, most
   profitable; `POST /api/intent`, the console's `plan` verb.
-- **How AlgoGlyph is reached** (`hub_algoglyph.rs`). Through its flow CLI
-  (`npm run flow -- kernel <id> -`), found at `$MCP_ALGOGLYPH_DIR` or two default checkouts.
+- **How AlgoGlyph is reached** (`hub_algoglyph.rs`; I0227, ADR 0039). AlgoGlyph is the git
+  submodule [`tools/research/vendor/algoglyph`](../../tools/research/vendor/algoglyph), pinned at one
+  commit. Its record [`algoglyph.pin.json`](../../tools/research/vendor/algoglyph.pin.json) holds the
+  commit, the kernels the stack needs and the runner's catalogue there. The pin is the only
+  AlgoGlyph version the fork trusts, and
+  [`tools/research/algoglyph-pin`](../../tools/research/algoglyph-pin) installs it (`install`),
+  checks it (`check`) and moves it (`bump [REF]`, which stages the gitlink and the record). The
+  planner's kernels run through the flow CLI (`npm run flow -- kernel <id> -`). The checkout is
+  `$MCP_ALGOGLYPH_DIR` when it is set. Otherwise it is the first installed checkout cleanly at the
+  pin: the submodule, else `~/dev/algoglyph-wt/main` or `~/dev/algoglyph`. mcp-e2e takes the same
+  one (`algoglyph-pin runner`). The submodule's crate `algoglyph-kernels` is linked into mcp-rhai.
+  Every sorting kernel of its registry that the runner does not list is a catalogue entry with
+  engine `native-rust`, after the runner's entries (`algoglyph.kernels`, Rhai `kernels()`). It is
+  answered in-process, not through npm (`algoglyph_native.rs`). The planner's own kernels have no
+  Rust port, so they stay on the runner.
   `flow_serve.rs` keeps one long-lived `flow serve` per process when `MCP_ALGOGLYPH_SERVE` is on.
   `kernel_feed.rs` and `mcp-kernel-feed` complete a kernel's input from the store's trailing
   samples (only `action-plan` has a feed today).
+- **Kept current in the background** ([Strategist and blackboard](strategist-and-blackboard.md)).
+  The panel's strategist runs the same planner in process (`plan_pipeline.rs`, shared with
+  `mcp-plan`) once per game month and at least every few minutes, with transport-investment,
+  track-planning and town advice on a small pool of workers and one `flow serve` for the panel.
+  It writes the result to the panel's blackboard (`strategy.*`) and publishes `plan.strategy`.
 
 The planner's model, its versions, measurements and every route are in
 [`../mcp-control.md`](../mcp-control.md) (from "A route planner with modes of transport" on), and
@@ -75,8 +119,10 @@ the AlgoGlyph hub methods in [`../mcp-hub.md`](../mcp-hub.md) ("AlgoGlyph: the p
 
 The planner runs when the bot starts, and once a game month after that. The monthly run is the
 panel service [`replan.rhai`](../../tools/research/mcp-panel/rhai/replan.rhai) (Scripts page, or
-`POST /api/services/start {"name":"replan"}`). It composes what exists and decides nothing of
-its own:
+`POST /api/services/start {"name":"replan"}`). Each round makes one plan and then goes through
+every running company of its AI (`AI`). Each company gets the steps below with its own entry of
+`bot_settings.companies`. A company the plan has no entry for is skipped with a line that says so.
+The script composes what exists and decides nothing of its own:
 
 | Step | Source |
 |---|---|
@@ -84,11 +130,11 @@ its own:
 | Its rank by value and its value change over the last six months | the store's views `company_latest` and `company_month` |
 | The competition: each company's last quarter, and per transport type the profit per vehicle a year old, with the leader and this company's gap to it | the same calls, `openttd://vehicles` |
 | A fresh portfolio on today's map and money | `POST /api/bots/planned` (mcp-plan, AlgoGlyph track-planning and knapsack-dp), published as `plan.portfolio` and `plan.bot_settings` |
-| The chance that a new line pays | AlgoGlyph `bayes-update` on this company's own lines a year old: earned or lost |
-| The months to pay back the portfolio's investment | AlgoGlyph `pert-monte-carlo`, optimistic, likely and pessimistic at the posterior's upper end, mean and lower end |
+| The chance that a new line pays | AlgoGlyph `bayes-update` on this company's own lines a year old, earned or lost, kept per mode (rail, road, air, water, by vehicle type). A plan is judged by the modes of the lines it adds: a freight slot or the rail pair is rail, the air pair is air. Where it adds two modes, the weaker lower bound decides. A plan that adds no line is judged on the whole record |
+| The months to pay back the portfolio's investment | AlgoGlyph `pert-monte-carlo`, optimistic, likely and pessimistic at the posterior's upper end, mean and lower end, over the monthly profit of the chosen lines (`predicted_monthly`): the plan's freight price of a line (a freight line without one is another company's and counts 0), else the planner's own monthly profit above 0 of the option it chose (the portfolio's `monthly_profit`), else this company's realised profit per vehicle of its earning lines of that mode a year old (last year's, over 12), times the vehicles the option buys (the portfolio's `vehicles`, else 1). It is the profit of a line that pays, since `bayes-update` weighs the chance that it does, and per vehicle, since a mature line's fleet is not what a new line buys. Otherwise the line counts 0. The record's `monthly_from` counts the lines priced each way, and `earned` how many earning lines of each mode a record price came from |
 | The verdict | a switch only when the lower end is at least `MIN_PAYS` (0.5) and 80 % of the draws pay back within `HORIZON_MONTHS` (24) |
-| The changes | `build_plan::apply`: only settings that differ from the bot's live ones, each approval-gated. Nothing new is proposed while an earlier change for the company still waits for the owner, or while another planner holds the company: the shared key `planner.<company>` names it (unset or `replan`: this service) |
-| The record | the shared blackboard `replan.<company>` (a `rhai.shared` event, so on the bus and in the store), and a `plan` record on the Majordomus mesh when the panel has a mesh session |
+| The changes | `build_plan::apply_to` that company, in one call: only settings that differ from the bot's live ones, each approval-gated, after [`bot_floors.rhai`](../../tools/research/mcp-panel/rhai/bot_floors.rhai) `guard` (below). Nothing new is proposed while an earlier change for the company still waits for the owner, or while another planner holds the company: the shared key `planner.<company>` names it (unset or `replan`: this service) |
+| The record | the shared blackboard `replan.<company>` (a `rhai.shared` event, so on the bus and in the store), and a `plan` record on the Majordomus mesh when the panel has a mesh session. `held` is why the round held, as text: another planner, approvals still waiting, or the model's reason. It is null when the round proposed or had nothing to change. `held_by` is the planner refusal, `record.by_mode` and `model.by_mode`/`judged_by` the per-mode record, `floors` what the guard did, and `sent` the settings filed |
 
 The planner's call prices up to 16 rail lines with AlgoGlyph and took 3 min 10 s at load 50, so the
 script raises its own HTTP timeout for that call only (`http_timeout(seconds)`, per script thread).
@@ -99,17 +145,81 @@ quarter before) and a rating of 360 (+107). Sindingbury Transport earned 71,323 
 company 1 earned 33,873; company 1 led for road vehicles and aircraft. Its record was 12 of 12
 lines earning, so a new line paid with at least 0.85 at the 90 % lower bound, and 18 settings were
 proposed, each waiting for approval. The round in January 1954 found the plan equal to the live
-settings. In that round track-planning found a route on the map for none of the 21 rail lines, so
-no line went to the bot unpriced and the round held. Mesh records: NOT RUN, because the panel had
+settings. <!-- open-finding kind=failed -->In that round track-planning found a route on the map for none of the 21 rail lines, so
+no line went to the bot unpriced and the round held.<!-- /open-finding --> <!-- open-finding kind=not-run -->Mesh records: NOT RUN, because the panel had
 no `$MAJORDOMUS_URL`.
+
+Why none of the 21 had a route. OBSERVED: the 30 rounds of that game in the :8800 store that
+priced lines on the map include only this one that found nothing; the others found 10 to 20. The
+same round's `knapsack-dp` call to AlgoGlyph succeeded, so the runner worked. OBSERVED on a copy of
+the game's save with its 8 AIs running: track-planning refuses an input whose openttd://map/terrain
+slopes differ from openttd://map's heights ("read map and terrain at the same moment"). 3 of 400
+back-to-back reads of the input from the panel had such a difference, after a terraform between the
+map read and the terrain read. mcp-plan read that input once and gave it to every line, so one
+refusal meant 21 refused lines. INFERRED: this is what happened in January 1954. The panel logged
+only the count, so that round's refusal text was never recorded. Since then linecost.rs
+`coherent_input` reads the map again after the other resources and reads the whole input again while
+the heights change, up to three times. It then leaves the terrain out rather than send an input that
+will be refused, and records how it read in `line_costs.input`. The panel names the reason for each
+line without a route. Details are in
+[`track-planning-refuses-a-map-and-terrain-read-at-different-moments`](../../.ai/repo/knowledge/curated/track-planning-refuses-a-map-and-terrain-read-at-different-moments.md).
 
 On 2026-11-22 the first version proposed again every round. The plan's `fr*` slots changed
 from round to round, so the proposals did not collapse onto earlier ones, and about 130 waited unanswered.
 That is why a round now holds while anything waits.
 
+### The plan keeps the bot's autopilot floors
+
+PrismaticAI raises `own_lines` to 10 and `max_routes` to 30, caps `cash_reserve` at 5000, and sets
+`intercity` and `self_steward` only while it has no plan (`main.nut`, `if (b.autopiloted)`). A plan
+is one complete freight slot, the rail pair or the air pair. Once a re-plan gives it one, the bot
+runs on its live values. In game 10487 (2026-11-23) replan filed 36 `ai.set_setting` rows on
+1952-04-05 to 1952-04-07. The owner's chat approved the first. The approval deadline's standing
+verdict `approve` executed the other 35 on 1952-04-12, with nobody answering. On 1952-04-15 the
+heartbeat changed from `own_cap=10 ... autopilot=engaged` to `own_cap=4 ... own_lines=4
+autopilot=growth-on-plan`. The 4 was the run's start string, inert while the floor applied. The
+bot stayed there until the game ended in 2114, with 42 vehicles. Run 12609 did the same through
+three chat approvals (#227, #460, #461) that completed slot `fr10` over nine months. No other path
+handed the bot its slots. The bot started with every slot unset, and the live values of
+`fr_` and `fr2_` are those of approved rows (#31 to #33, #129 to #131).
+
+`bot_floors.rhai` is the panel's one copy of those floors. The test
+`the_floors_are_main_nuts_autopilot_block` (`src/rhai_shared.rs`) reads `main.nut` and fails when
+the two drift. Its `guard(live, diff)` takes the bot's line groups from the names the bot declares
+(`x_from`/`x_to`/`x_cargo`, `x_a`/`x_b`), so it names no slot (rule
+`project.decision-authority-boundaries` B2). It changes a plan's difference in four ways:
+
+1. A plan never turns the autopilot off, because with it off there are no floors.
+2. A line the plan touches is filed whole, so its members go through the same plan.
+3. With the autopilot on, a floor key that the plan proposes is held to its floor.
+4. When the bot would be planned afterwards, each declared floor key whose live value would drop
+   the floor is filed at its floor in the same call. The 1952-04 plan of 10487 would have carried
+   `own_lines=10`.
+
+A bot that is already planned and has lost a floor is offered it back alone while the model holds
+its new plan. An approval of the whole plan at once is the plan batch of `fix/approval-plan-batch`
+(one plan id over every row of one `apply_to`). Until that lands, an approver can still pick single
+rows of a plan by hand, but the deadline's `approve` executes all of them. A mode with no line a
+year old starts at the prior alone, whose lower bound is below `MIN_PAYS`. So replan never proposes the
+first line of a mode. The bot's autopilot builds that first line itself, as it built the trains of
+10487 (a design review by codex, 2026-11-24, named this cold start).
+
 The payback is only as good as the planner's monthly profit, and the planner over-predicts
 ([`the-planner-overpredicts-what-a-line-earns`](../../.ai/repo/knowledge/curated/the-planner-overpredicts-what-a-line-earns.md)).
 The record-based lower bound is what discounts it.
+
+Before 2026-11-25 the portfolio dropped the price of a chosen passenger pair, so such a line
+counted 0 a month. In the owner's game 21647 (store of the :8800 panel) 2475 of 2832 replan rounds
+predicted 0, so the model never ran ("no payback to model") while 11 of 12 lines a year old earned
+at a company value of 44.9M (2000-09). The portfolio now keeps the planner's monthly profit and the vehicle count of each chosen
+option. A line still without a price counts at the realised profit per vehicle of its mode's
+earning lines. That figure comes from surviving lines a year old or more, the same survivors the
+bayes-update counts, so the record's lower bound is the only discount on it; `monthly_from.earned`
+shows how many lines it rests on. Two reviews named the flaws of the first version, and each is
+fixed. codex (2026-11-25) named the double count of a mean that includes the losing lines, and the
+dropped planner price. openttd-51 (PR #311) named four more: a mature line's whole fleet priced as
+one new line, a planner price of 0 counted as priced, the option matched on mode alone, and the
+missing count of lines.
 
 ## Where it lives
 
@@ -125,14 +235,20 @@ The record-based lower bound is what discounts it.
 | [`tools/research/mcp-rhai/src/intent.rs`](../../tools/research/mcp-rhai/src/intent.rs) | sentences to queries |
 | [`tools/research/mcp-rhai/src/graph.rs`](../../tools/research/mcp-rhai/src/graph.rs) | the road network as a graph |
 | [`tools/research/mcp-rhai/src/hub_algoglyph.rs`](../../tools/research/mcp-rhai/src/hub_algoglyph.rs), [`flow_serve.rs`](../../tools/research/mcp-rhai/src/flow_serve.rs), [`kernel_feed.rs`](../../tools/research/mcp-rhai/src/kernel_feed.rs) | how kernels are called and fed |
-| [`tools/research/mcp-rhai/src/panel_bot.rs`](../../tools/research/mcp-rhai/src/panel_bot.rs) | the planned bot start: portfolio to settings |
+| [`tools/research/mcp-rhai/src/panel_bot.rs`](../../tools/research/mcp-rhai/src/panel_bot.rs) | the planned bot start: portfolio to settings, one plan per company of the AI |
+| [`tools/research/mcp-rhai/src/plan_pipeline.rs`](../../tools/research/mcp-rhai/src/plan_pipeline.rs) | one planner run, shared by `mcp-plan` and the panel's strategist |
 | [`tools/research/mcp-rhai/src/bin/mcp-plan.rs`](../../tools/research/mcp-rhai/src/bin/mcp-plan.rs), [`mcp-intent.rs`](../../tools/research/mcp-rhai/src/bin/mcp-intent.rs), [`mcp-kernel-feed.rs`](../../tools/research/mcp-rhai/src/bin/mcp-kernel-feed.rs) | the command-line front ends |
 
 ## How it is tested
 
 - `cargo test` in `tools/research/mcp-rhai`: tests in `plan.rs`, `cargo.rs`, `linecost.rs`,
   `yards.rs`, `sites.rs`, `invest.rs`, `calibrate.rs`, `intent.rs`, `hub_algoglyph.rs`,
-  `flow_serve.rs`, `kernel_feed.rs` and `panel_bot.rs`.
+  `flow_serve.rs`, `kernel_feed.rs`, `panel_bot.rs` and `plan_pipeline.rs`. The rival and sibling
+  claims are covered by `rail_stations_near_a_raw_producer_hold_it_for_their_company`,
+  `a_plan_for_a_company_leaves_out_the_producers_another_company_holds`,
+  `two_companies_of_one_ai_are_handed_different_producers_best_first` and
+  `every_running_company_gets_a_plan_of_its_own`. A whole `replan.rhai` round over stubbed reads
+  is covered by `replan_proposes_each_company_of_its_ai_its_own_plan` (`rhai_shared.rs`).
 - `tools/research/mcp-intent-check`: the owner's plan sentences typed into the game's console and
   answered end to end. `tools/research/mcp-carryout-check`: an answered sentence's settings reach
   the bot, through the approval gate.
@@ -143,7 +259,7 @@ The record-based lower bound is what discounts it.
 
 ## Related
 
-- [PrismaticAI](prismatic-ai.md), [Duels](duels.md), [Event bus and store](event-bus-and-store.md),
+- [Strategist and blackboard](strategist-and-blackboard.md), [PrismaticAI](prismatic-ai.md), [Duels](duels.md), [Event bus and store](event-bus-and-store.md),
   [Hub](hub.md), [Rail steward and monitor](rail-steward-and-monitor.md)
 - [Portfolio under a budget](../concepts/portfolio-under-a-budget.md),
   [Calibration against reality](../concepts/calibration-against-reality.md),

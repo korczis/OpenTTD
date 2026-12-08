@@ -6,6 +6,7 @@ add_files(
     prismatic_mcp.h
     prismatic_mcp_ai.cpp
     prismatic_mcp_ai.h
+    prismatic_mcp_ai_control.h
     prismatic_mcp_ai_status.cpp
     prismatic_mcp_ai_status.h
     prismatic_mcp_api.cpp
@@ -30,6 +31,7 @@ add_files(
     prismatic_mcp_panel.cpp
     prismatic_mcp_registry.h
     prismatic_mcp_registry.cpp
+    prismatic_mcp_rules.h
     prismatic_mcp_ui.h
     prismatic_mcp_text.h
     prismatic_mcp_ui.cpp

@@ -38,11 +38,55 @@ is removed and replaced in the same slot stays open until `deny` or `clear`.
 `tools/research/mcp-e2e --coplay` does all of it. It reads the running bot's company from the game
 (`/api/bots`), opens it through the panel's console, refuses to go on when the server does not
 confirm it, and has the GUI client join that company under the name `owner`. With `--arm-input` the
-panel and scripts can still press the client's widgets.
+panel and scripts can still press the client's widgets. That client then is not an approver (see
+"Who approves").
+
+### The bot's settings
+
+`PRISMATIC_BOT_SETTINGS="name=value,name=value,..."` in the launcher's environment holds the settings
+the bot starts with, as `start_ai` arguments. A later name wins, so overrides go at the end. It applies to a planned bot, on top
+of what the planner's portfolio chose, and to an unplanned one (`--no-plan-bot`), on its own
+(`panel_bot.rs` `unplanned_settings`). Before 2026-11-23 an unplanned bot ignored it and started on
+the defaults, `max_routes 4` among them. A malformed list is refused whole, and the panel's `ai`
+events say so. A loaded game keeps the settings it saved.
+
+### Who approves
+
+The owner decided on 2026-11-22 (recorded with `majordomus decision`). The owner's own client runs
+unarmed and is registered on the server as an approver. An agent that co-plays does it through a
+client of its own, and that client is armed and never an approver. Identities decide, not input
+paths: no check inside the process tells a person's click from synthetic input at the OS level, but
+the server's approver list (`prismatic_mcp approvers`, ADR 0038) holds keys, and only the owner's
+key is on it.
+
+`mcp-e2e --coplay` registers the client named `owner` once it has joined
+(`prismatic_mcp approvers add <client id>` through the panel's console). The key is stored, so a
+restart of the client keeps it. With `--arm-input` it registers nothing and says so, and the owner
+approves in the panel (`/?owner=<secret>`). An armed client may still look at the queue and deny,
+but it never approves: both the client and the server refuse it.
 
 The same change fixes the client supervisor in `mcp-e2e`. Under `set -e`, a crashed client
 (`wait` returning 134) ended the restart loop, so the client was never restarted (seen
 2026-11-22, an abort in libiconv at Cocoa start-up).
+
+## Services
+
+`mcp-e2e --coplay` starts the panel services that a co-play game runs, so nobody has to post them by
+hand:
+
+- `arena` fills the other seven companies ([live-arena.md](live-arena.md)).
+- `replan` re-plans the bot every game month ([Planner and AlgoGlyph](mechanisms/planner-and-algoglyph.md#replanning-while-the-game-runs)).
+- `watchdog` says when a company has built nothing for longer than its data-tuned threshold, and
+  what holds it ([The progress watchdog](mechanisms/rhai-scripting.md#the-progress-watchdog)).
+
+`--lineup "AAAHogEx,LuDiAI AfterFix,CivilAI,AdmiralAI,NoCAB,DictatorAI,SimpleAI"` names the other
+companies of a new world instead of the arena's lineup. Each is started with the server's `start_ai`
+once the bot's company exists, so the bot keeps company 1. With `--lineup`, and with `--load` (whose AIs
+come from the save), the default services are `replan watchdog build_audit rail_monitor
+capital_watch gap_watch`, without the arena; a new world with the arena runs `arena replan watchdog
+build_audit rail_monitor capital_watch` (the monitors change nothing in the game, and the leader-gap
+watch joins it once it tells and proposes only for the owner's company, #319). `MCP_SERVICES` names another list, and an empty value starts none. A service that does not start is
+reported on stderr, and the stack runs on without it.
 
 ## Validation
 
@@ -70,7 +114,7 @@ the owner's game:
    (`<tmp>/save/<name>.sav`), and that directory is removed when the panel stops. Copy the file to
    `~/Documents/OpenTTD/save/` first.
 2. Stop the stack (Ctrl-C on `mcp-e2e`, or SIGINT to the panel).
-3. Start it from the savegame: `tools/research/mcp-e2e --arm-input --coplay --load <file>`. The panel
+3. Start it from the savegame: `tools/research/mcp-e2e --coplay --load <file>`. The panel
    passes `-g <file>` to the server instead of `-G <seed>`. It starts no new bot, because the saved AI
    companies play on, each restarted by the game from its saved data. `--coplay` opens the company
    the game reports for the bot and joins the client to it, as on a new world. The arena counts the
@@ -85,6 +129,35 @@ the news-refs branch. All 8 companies came back with their names, money and loan
 `/api/bots` listed all 8 AIs running: PrismaticAI four times, AAAHogEx, LuDiAI AfterFix, CivilAI
 and AdmiralAI. No new bot was started. The client half (`--coplay` after `--load`): NOT RUN on
 that check.
+
+### Signing in as the owner
+
+Approve and auto-approve in the panel need the owner's cookie, which one visit to `/?owner=<secret>`
+sets. `mcp-e2e` opens that link in the owner's default browser when it starts (not with
+`--no-browser`). It reads the secret from the owner's own file
+(`$PRISMATIC_PANEL_OWNER_SECRET_FILE`, default `~/.config/prismatic/panel-owner-secret`, mode 0600)
+and never prints it. Without the file it opens the plain panel.
+
+### The standing verdict
+
+The owner decided on 2026-11-22 (recorded with `majordomus decision`) that an approval nobody answers
+in the co-play game is carried out after 30 game days, when it is one a chat approver could decide:
+the company's own AI settings, which replan proposes every month. With the default `keep`, replan's
+plans were retired unanswered and never took effect. Start the stack with
+`mcp-e2e --coplay --approval-deadline 30:approve`. The owner can still approve or deny earlier in the
+control window or in the panel. Anything wider than the company's own AI is retired as under `keep`
+([approval-gate.md](mechanisms/approval-gate.md) "The deadline").
+
+### After a load
+
+A `load` on the server restarts its game, and every client reconnects in the same process. Upstream
+it rejoins as a spectator (`NetworkClientConnectGame(last_joined, COMPANY_SPECTATOR)` in
+`src/openttd.cpp`). In the game of 2026-11-22 the owner therefore landed among the spectators after
+each deploy and had to be moved back by hand (`move 3 1`). In a research build a client that played
+a company now asks for that company again (`ResearchRejoinCompany`,
+`src/network/core/network_game_info.cpp`). The co-play opening is server state that a load does not
+clear, so the server admits the owner into the co-play company as it did on the first join. A client
+that was a spectator rejoins as one.
 
 ## Limits
 

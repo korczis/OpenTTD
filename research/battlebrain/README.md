@@ -46,6 +46,9 @@ flowchart LR
 
 ## Authority matrix
 
+Every investment selector with its code path and fallback, and the end-to-end status of
+Battlebrain's shadow and live modes, are in the [capability matrix](../capability-matrix.md).
+
 Current state from the read-only audit of 2026-11-22. The target owner is the one component
 allowed to turn a candidate into an executable choice.
 
@@ -91,8 +94,8 @@ fixture under `tools/research/schema/fixtures/battlebrain/`:
 
 **Discovery.** The catalogue is whatever the runner answers at that checkout. The fixture
 `catalogue.json` is the real answer of algoglyph `1b8e009` (53 kernels). There is no built-in
-kernel list. Per-kernel domain checks exist only for `knapsack-dp` and `track-planning`. They
-belong to the adapters of the capability registry ([below](#capabilities-i0098)), which sit at a
+kernel list. Per-kernel domain checks exist only for `knapsack-dp`, `track-planning` and
+`transport-investment`. They belong to the adapters of the capability registry ([below](#capabilities-i0098)), which sit at a
 protocol boundary because the runner's outputs carry no schema.
 
 ## Capabilities (I0098)
@@ -100,32 +103,42 @@ protocol boundary because the runner's outputs carry no schema.
 Battlebrain declares what it needs computed as **capabilities**: a goal with typed inputs and
 outputs, and units on its amounts. `CAPABILITIES` in `battlebrain_contract.rs` is the only place
 they are declared. A **matcher** (`match_capability`) picks the kernel of the discovered catalogue
-that satisfies a capability. It reads only what the catalogue says (id, engine, the runner's
-input shape) and the **adapter registry** (`ADAPTERS`).
+that satisfies a capability. It reads three things: what the catalogue says (id, engine, the
+runner's input shape), the **derived kernel contracts** ([below](#derived-kernel-contracts-i0228)),
+and the **adapter registry** (`ADAPTERS`).
 
-An adapter states, for one kernel id:
+An adapter states, for one kernel id, only what no AlgoGlyph source states (`ADAPTER_HAND_KEPT`
+gives each field's reason, and every match record repeats it):
 
 - the capability it satisfies;
 - how each requirement field maps to the kernel's input and output, with the conversion;
-- whether the answer is exact, and why;
+- whether the answer is exact, and why, citing the AlgoGlyph test that holds it to a reference;
 - the domain check its output must pass (`domain_check` dispatches through the registry).
+
+The engine, the input keys and their JSON types, and the output keys come from the derived
+contract, so the adapter no longer restates the engine.
 
 It is the only explicit kernel list in the contract layer. **Owner:** battlebrain (this file and
 `battlebrain_contract.rs`). **Retirement:** when AlgoGlyph publishes a versioned input and output
-schema with units for each kernel ([proposal](algoglyph-contract-proposal.md)). The matcher then
-reads the mapping from the catalogue, and an adapter shrinks to its domain check or is deleted.
+schema with units and exactness for each kernel ([proposal](algoglyph-contract-proposal.md)). Its
+keys and types are already derived from the source, so an adapter then shrinks to its mapping and
+domain check, or is deleted.
 
 **Matcher rules.** Every kernel of the catalogue is considered. A kernel with no adapter for the
 capability is listed as `unadapted` and is never chosen. A kernel with an adapter is compatible
 only when all of these hold:
 
 - the kernel is in the catalogue;
-- the catalogue lists it with the adapter's engine;
+- the catalogue lists it with the engine its derived contract states;
 - the adapter maps every requirement field exactly once, and no field the requirement lacks;
-- the catalogue's input shape still declares every key the adapter maps. A shape the runner
-  writes as prose, such as `knapsack-dp`'s, counts as `opaque`, and that is recorded.
+- the derived contract of the catalogue's own commit declares every input key the adapter maps
+  (`input_shape_drift`) and every output key (`output_shape_drift`), and no key's derived JSON
+  type contradicts the requirement field's kind (`type_mismatch`). The shape is then `verified`.
+- without a contract of the catalogue's commit (a catalogue read from another AlgoGlyph
+  checkout), the catalogue's input shape must still declare every mapped key. A shape the runner
+  writes as prose counts as `opaque`, and that is recorded with `contract: null`.
 
-The catalogue states no units, so the record says that the adapter asserts them.
+The source states no units, so the record says that the adapter asserts them.
 
 **Ranking** among compatible kernels:
 
@@ -139,7 +152,7 @@ The catalogue states no units, so the record says that the adapter asserts them.
 | a capability nobody declared | `unknown_capability` |
 | a capability that no adapter serves | `no_adapter` |
 | every adapted kernel is absent from the catalogue (expired) | `kernel_expired` |
-| adapted kernels present but none compatible (`engine_mismatch`, `input_shape_drift`, `unmapped_field`, `unknown_field`) | `no_match` |
+| adapted kernels present but none compatible (`engine_mismatch`, `input_shape_drift`, `output_shape_drift`, `type_mismatch`, `unmapped_field`, `unknown_field`) | `no_match` |
 | a tie after the ranking | `ambiguous_capability` |
 
 **Records.** A match is written as an inference record: method `capability-match`, with params
@@ -163,6 +176,29 @@ Shadow records the same disagreement without refusing. Nothing here executes a k
 matcher only chooses, and a test checks that the contract, the policy and the binary spawn no
 process.
 
+**The planner uses the same matcher (I0221).** Every kernel the planner calls is chosen by
+capability, never by name: `Kernels` in `cargo.rs` reads the catalogue once (the runner's own
+`flow -- kernels` at the checkout's commit, or `mcp-plan --catalogue <file>`), matches each
+capability once with `match_capability` over `ADAPTERS`, builds the input under the adapter's
+keys and reads the answer by the adapter's paths. It is used by:
+
+- the portfolio (`portfolio-within-budget`);
+- the line price and the transfer yards (`rail-line-price`; `linecost.rs`, `yards.rs`);
+- the investment run (`routes-by-return`; `invest.rs`).
+
+The matcher may refuse, the runner may fail, or the answer may fail its domain check. In each
+case the kernel's answer is not used and the reason is recorded:
+
+- the portfolio's built-in DP decides, and `fallback` holds the reason, for example
+  `capability_unmatched` with the matcher's refusal;
+- a line is left unpriced, with `track.refused`;
+- the investment run is refused, with `runs[].refused`.
+
+Each answer a kernel gave names it as `kernel: {id, capability, catalogue: {digest, commit}}`. The
+plan's `kernels` holds the catalogue and the capability-match/v1 decision of every capability
+the plan resolved. A test (`b4_the_planner_calls_kernels_by_capability_only`) refuses a planner
+code line that names a kernel id of the catalogue.
+
 `battlebrain capabilities --catalogue tools/research/schema/fixtures/battlebrain/catalogue.json`
 prints the table below, and a test refuses a README that differs from it:
 
@@ -170,17 +206,60 @@ prints the table below, and a test refuses a README that differs from it:
 | capability | goal | inputs | outputs |
 |---|---|---|---|
 | `portfolio-within-budget` | the set of items with the highest total value whose total cost fits a budget | `costs`: amount[] (money), `values`: number[], `budget`: amount (money) | `chosen`: index[], `total_value`: number |
-| `rail-line-price` | what a rail line between two station tiles costs to build on this map, or that it has no route | `from`: tile, `to`: tile, `map`: resource, `prices`: resource | `status`: status, `price`: amount (money), `pieces`: list |
+| `rail-line-price` | what a rail line between two station tiles costs to build on this map, or that it has no route | `from`: tile, `to`: tile, `map`: resource, `prices`: resource, `blocked`: list | `status`: status, `price`: amount (money), `pieces`: list |
+| `routes-by-return` | for each demand between two places, its routes of one or two legs over the modes on offer, ranked by return on investment | `places`: list, `demands`: list, `modes`: list, `prebuilt`: list | `routes`: list, `chosen`: list, `why`: list |
 
 Catalogue `sha256:97e08572418b44db62dd546959a396dceddb555aa5a49d12ad54a9bd7a455c8d` at AlgoGlyph `1b8e009059`: 53 kernels (`npm run --silent flow -- kernels`).
 
 | capability | kernel | engine | input shape | exact | verdict |
 |---|---|---|---|---|---|
-| `portfolio-within-budget` | `knapsack-dp` | grid | opaque | yes | **chosen**: the only compatible kernel |
+| `portfolio-within-budget` | `knapsack-dp` | grid | verified | yes | **chosen**: the only compatible kernel |
 | `rail-line-price` | `track-planning` | custom | verified | yes | **chosen**: the only compatible kernel |
+| `routes-by-return` | `transport-investment` | custom | verified | no | **chosen**: the only compatible kernel |
 
-Every other kernel of the catalogue was considered and has no adapter for that capability (`portfolio-within-budget`: 52, `rail-line-price`: 52).
+Every other kernel of the catalogue was considered and has no adapter for that capability (`portfolio-within-budget`: 52, `rail-line-price`: 52, `routes-by-return`: 52).
 <!-- battlebrain capabilities:end -->
+
+## Derived kernel contracts (I0228)
+
+AlgoGlyph publishes no typed kernel schema yet, and this fork never edits it. What its source
+already states is derived instead, by `algoglyph-contracts`
+(`tools/research/mcp-rhai/src/algoglyph_contracts.rs`), into
+[`tools/research/schema/derived/algoglyph-contracts.json`](../../tools/research/schema/derived/algoglyph-contracts.json):
+one contract per kernel of the catalogue fixture, in the shape the
+[proposal](algoglyph-contract-proposal.md) defines (`algoglyph-kernel-contract/v1`). Each field
+names the source line or the test it comes from (`x-from`, `x-exercised`), and `absent` lists
+what no source states. The generator reads:
+
+- each kernel's own input text (a data form's `input`, or the graph form's doc comment in
+  `src/flow/cli.ts`), or the interface a grid kernel's `fromData` reads, for keys, required keys,
+  enums and descriptions;
+- the predicates its parser applies (`integer`, `finite`, `Array.isArray`, `record`, `typeof`,
+  `every`, `includes`, `length`), its local helpers and its destructuring defaults, for JSON
+  types and defaults. A predicate in a refusal (`if (...) return 'message'`) counts only when it
+  is negated, so `Array.isArray(params)` there says what params is not;
+- the result interface of a grid kernel, or the record a `solve` returns (literals,
+  `Number.isFinite(v) ? v : null`, a field of a typed call's result, a typed spread), for output
+  keys and types;
+- `test/flow-cli.test.ts`, which AlgoGlyph requires to run every data form, for the keys its tests
+  run each kernel on and read from the answer.
+
+The source is read from git at one commit, never from a working tree. Its root is a parameter:
+`--algoglyph DIR`, else `$ALGOGLYPH_ROOT`, else the submodule `.gitmodules` declares for
+AlgoGlyph, else the transitional checkout `~/dev/algoglyph-wt/main` until that submodule lands.
+The derivation refuses a catalogue of another commit than the source.
+
+```sh
+cargo run --release --offline --no-default-features --manifest-path tools/research/mcp-rhai/Cargo.toml --bin algoglyph-contracts            # regenerate
+cargo run --release --offline --no-default-features --manifest-path tools/research/mcp-rhai/Cargo.toml --bin algoglyph-contracts -- --check # exit 1 while stale
+```
+
+`tools/gate.sh change` runs the check. Without an AlgoGlyph checkout the tool reports NOT RUN and
+exits 3, and the tier is PARTIAL rather than PASS (`--source-optional` makes that exit 0 for a
+caller that only wants the NOT RUN line). Like the battle post-mortems, it needs cargo, which the Surfaces
+CI does not have, so it is not a `surfaces.toml` generator. `cargo test --bin algoglyph-contracts`
+also fails while the artifact differs from what the pinned source derives. `cargo test --bin
+battlebrain` fails while the artifact's commit is not the catalogue fixture's.
 
 ## Shadow mode (I0096)
 
@@ -255,7 +334,8 @@ The directive sets `planned_freight_only=1` and one `fr_*` slot.
 - `battlebrain serve --once` hands the directive out to exactly one loopback GET.
 - The executor applies a live block only through a pull keyed with the block's own idempotency
   key, on or before its stale date in game time.
-- `battlebrain rollback` gives the directive back to the baseline (`planned_freight_only=0`).
+- `battlebrain rollback --snapshot <record> --company <id> [--of <live directive>]` gives the
+  company back to the baseline, as a live decision of its own (see the round-2 fixes below).
 
 ## Executor binding after the red-team review (I0117)
 
@@ -265,7 +345,7 @@ are closed here:
 - **The block binds the payload.** `battlebrain-decision/v2` carries `settings_digest`, the digest
   of the exact settings string, and the executor recomputes it (`payload_mismatch`).
 - **One author per slot.** A directive without a decision block may not set any `fr_*` slot
-  (`fr_needs_decision`). The rollback (`planned_freight_only=0`) and other settings still pass.
+  (`fr_needs_decision`). Settings that touch no slot still pass without a block.
 - **One approval that expires.** A live decision is applied only through
   `openttd.ai.set_settings`: all settings under one approval, applied at once, expiring at the end
   of the decision's stale date (`live_expiry`). A game without that tool refuses the decision
@@ -290,6 +370,29 @@ are closed here:
   `POST /api/tools/openttd.ai.set_settings` and a `POST /api/rpc` `tools/call` of either name no
   writer. A call that changes an `fr_*` setting is refused with `fr_needs_writer`. The decision
   executor calls `openttd.ai.set_settings` itself, not through these routes, so it is unaffected.
+
+**Round 2 of the review** closed four more gaps:
+
+- **Rollback.** A blockless rollback never reached the game. The pull needs an observation that
+  `battlebrain serve` never makes (409), `serve` refuses a directive without a key, and slot 1
+  would have stayed set. `battlebrain rollback` now writes a live decision of its own:
+  - the settings are `planned_freight_only=0` with every slot cleared (`fr_from=-1` through
+    `fr16_from=-1`);
+  - it is decided on a snapshot, and its records are a hold candidate and a decision with policy
+    `rollback@1`, derived from the decision it reverses;
+  - it is keyed `<that decision's key>:rollback`.
+
+  It is served and applied like any live decision. A test runs it through `decision_gate`,
+  `live_world` and the directive parser.
+- **The world is checked on the live path.** A block now carries `snapshot_tick`. `apply_live`
+  checks the world (`live_world`) before the stale date and before `openttd.ai.set_settings`. It
+  refuses `world_changed` when the game's tick is behind the snapshot: an earlier save reloaded,
+  even one whose date is on or before `valid_until`, or another world. It refuses
+  `not_an_ai_company` when the company is not an AI company now.
+- **Boundary B6** now covers that order in `apply_live` as well as `pull_with`'s.
+- **The served-key ledger** records a key only once a loopback GET has been accepted, so a
+  failed bind no longer burns it. `BATTLEBRAIN_STATE_DIR` (else `$HOME`) must be an absolute
+  path; a relative one, or no `HOME`, is refused.
 
 Still open:
 
@@ -322,6 +425,11 @@ condition, not output equality:
 - PrismaticAI runs with `planned_freight_only=1`, so the line has one author;
 - every divergence across at least three captures (seeds, maps or companies) is classified, and
   none is `defect`.
+
+The runbook that takes one decision live, and back, is one script with a subcommand per phase,
+[`tools/research/battlebrain-cutover`](../../tools/research/battlebrain-cutover). It stops at
+the owner's approval and never approves. It is rehearsed offline against the stand-in game of
+the live path; see [cutover.md](cutover.md).
 
 ## Phase 06: evidence, duels and regression gates
 
@@ -385,8 +493,10 @@ and `intent.rs`, are named gaps there. They stay until the cutover.
 - AlgoGlyph still has no kernel version, output schema or units. The invocation envelope pins
   the catalogue digest and checkout instead, and the adapters assert the mapping and the units
   ([proposal](algoglyph-contract-proposal.md)).
-- The planner (`cargo.rs`, `linecost.rs`) still calls `knapsack-dp` and `track-planning` by name.
-  Battlebrain checks that the planner's portfolio kernel agrees with the match. The planner's
-  track answers name no kernel, so that check does not cover them.
+- Battlebrain checks only the planner's portfolio kernel against its match (`PLAN_KERNELS`).
+  The line prices now name their kernel at `/freight/*/options/*/track/kernel/id` and
+  `/line_costs/kernel`, but the live refusal does not read them yet.
+- `routes-by-return` is a capability the planner computes and Battlebrain does not consume. A live
+  run with `--catalogue` is still refused when it resolves to no kernel.
 - The portfolio refuses a `knapsack-dp` answer that fails `domain_check` and records `fallback`
   and `truncation`, but its candidate cap (40) is not yet read from the plan's params.

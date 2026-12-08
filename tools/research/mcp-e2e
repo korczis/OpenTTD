@@ -35,7 +35,15 @@
 #                                forced on every start, so no saved choice changes it; e.g. NoirGFX)]
 #                               [--coplay (the GUI client plays the bot's company together with the
 #                                bot instead of watching: the server opens it with `research_coplay
-#                                allow`, the client joins it, research/coplay.md)]
+#                                allow`, the client joins it, and the co-play services start:
+#                                $MCP_SERVICES, default "arena replan watchdog"; research/coplay.md)]
+#                               [--approval-deadline DAYS[:keep|approve] (the operator's standing verdict for an approval
+#                                nobody answers within DAYS game days, read by the server at start as
+#                                PRISMATIC_MCP_APPROVAL_DEADLINE; default 30:keep; research/mechanisms/approval-gate.md)]
+#                               [--lineup "AI,AI,..." (the other companies of a new world, each started with
+#                                the server's `start_ai` once the bot's company exists; a name is an AI's
+#                                own name as `list_ai` shows it; with --lineup the arena is not among the
+#                                default co-play services, since the lineup is given; research/coplay.md)]
 #                               [--load FILE (start from a savegame instead of a new world: its AI
 #                                companies play on and no new bot is started; with --coplay the
 #                                client joins the bot company the game reports; research/coplay.md)]
@@ -50,7 +58,7 @@ BIN="$ROOT_DIR/build-gate-research/openttd"
 PANEL_PORT=8800 MCP_PORT=8731 GAME_PORT=3979 SEED="$RANDOM"
 GUI=1 BROWSER=1 AUTO=() WINDOW="" DIRECTOR=1 VIEW_PORT="" INSTANCES=1 EXTRA_PIDS=() ARM_INPUT=0 PLAN=() NULL_CLIENT=0
 PANEL_IMPL="${MCP_PANEL:-rust}"
-ASK_COUNTDOWN=10 GFX=OpenGFX COPLAY=0 LOAD=() ENV_ONLY=0
+ASK_COUNTDOWN=10 GFX=OpenGFX COPLAY=0 LOAD=() ENV_ONLY=0 LINEUP=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -73,6 +81,9 @@ while [[ $# -gt 0 ]]; do
     --ask-countdown) ASK_COUNTDOWN="${2:?--ask-countdown needs seconds (0 = off)}"; shift 2 ;;
     --gfx) GFX="${2:?--gfx needs a base graphics set name}"; shift 2 ;;
     --coplay) COPLAY=1; shift ;;
+    --lineup) LINEUP="${2:?--lineup needs a comma-separated list of AI names}"; shift 2 ;;
+    --approval-deadline) [[ "${2:-}" =~ ^[0-9]{1,4}(:(keep|approve))?$ ]] || { echo "mcp-e2e: --approval-deadline takes <game days>[:keep|approve]" >&2; exit 2; }
+                         export PRISMATIC_MCP_APPROVAL_DEADLINE="$2"; shift 2 ;;
     --load) [[ -f "${2:?--load needs a savegame file}" ]] || { echo "mcp-e2e: no savegame at $2" >&2; exit 2; }
             LOAD=(--load "$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"); shift 2 ;;
     --env) ENV_ONLY=1; shift ;;
@@ -195,29 +206,61 @@ for var in PANEL_PORT MCP_PORT GAME_PORT; do
   fi
 done
 
-# AlgoGlyph's flow runner, when a checkout of it is here: the planner's portfolio then runs on its
-# knapsack-dp kernel (the answer names the solver). Override with MCP_ALGOGLYPH_DIR; unset: built-in.
+# AlgoGlyph's flow runner: the planner's portfolio then runs on its knapsack-dp kernel (the answer
+# names the solver). AlgoGlyph is the submodule tools/research/vendor/algoglyph, pinned at one commit
+# whose runner lists every kernel the stack uses (tools/research/vendor/algoglyph.pin.json, `needs`;
+# I0227, ADR 0039). `algoglyph-pin runner` names the installed checkout cleanly at that commit: the
+# submodule, else ~/dev/algoglyph-wt/main or ~/dev/algoglyph when one of them is at the pin. A
+# checkout at any other commit is passed over, never used silently: the pin is the only version the
+# fork trusts. MCP_ALGOGLYPH_DIR overrides (an experiment against another version); none: built-in.
 if [[ -z "${MCP_ALGOGLYPH_DIR:-}" ]]; then
-  # A checkout of origin/main first (~/dev/algoglyph-wt/main, detached), then the trunk:
-  # AlgoGlyph's main carries the whole planner stack since 1b8e009 (2026-11-17;
-  # its answers equal exact-prices' on every kernel the stack uses). The stacked branches stay as
-  # fallbacks while the primary checkout is behind origin/main: a checkout is taken only when its
-  # flow CLI lists every kernel the stack uses, so a stale one is passed over, never used silently.
-  NEED_KERNELS="knapsack-dp track-planning transport-investment action-plan"
-  for d in "$HOME/dev/algoglyph-wt/main" "$HOME/dev/algoglyph" "$HOME/dev/algoglyph-wt/feature/exact-prices" "$HOME/dev/algoglyph-wt/feature/transport-investment" \
-           "$HOME/dev/algoglyph-wt/feature/action-plan" "$HOME/dev/algoglyph-wt/feature/track-planning" "$HOME/dev/algoglyph-wt/feature/flow-cli"; do
-    [[ -f "$d/package.json" ]] && grep -q '"flow"' "$d/package.json" && [[ -d "$d/node_modules" ]] || continue
-    kernels="$(cd "$d" && npm run --silent flow -- kernels 2>/dev/null || true)"
-    missing=""
-    for k in $NEED_KERNELS; do grep -q "\"$k\"" <<<"$kernels" || missing="$missing $k"; done
-    if [[ -z "$missing" ]]; then
-      export MCP_ALGOGLYPH_DIR="$d"
-      break
-    fi
-    echo "    AlgoGlyph at $d lacks:$missing (a stale checkout?); trying the next" >&2
-  done
+  if d="$(cd "$ROOT_DIR" && tools/research/algoglyph-pin runner)"; then
+    export MCP_ALGOGLYPH_DIR="$d"
+  else
+    echo "    no AlgoGlyph runner at the pin (tools/research/algoglyph-pin install); the planner uses its built-in solver" >&2
+  fi
 fi
 [[ -n "${MCP_ALGOGLYPH_DIR:-}" ]] && echo "    AlgoGlyph runner: $MCP_ALGOGLYPH_DIR"
+
+# The stack's run token (mcp-panel --run-token-file, panel.rs RUN_TOKEN_HEADER): the panel and its
+# helpers (mcp-rhai --panel-token-file) read it from a 0600 file of this run, so it is on no command
+# line, in no log and in no environment. It names a caller as this stack's own and never opens an
+# owner's route (approving, auto-approve, the approvers).
+make_run_token() {
+  local file="$1"
+  ( umask 077; od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$file" )
+  [[ -s "$file" ]]
+}
+
+# A client's personal directory holds its secrets.cfg, where the owner's client keeps the key that
+# makes it the approver (#228): only the owner may read it. The client is started under umask 077,
+# and this closes what was made before or around it.
+seal_client_home() {
+  local home="$1"
+  [[ -d "$home" ]] || return 0
+  chmod 700 "$home"
+  find "$home" -name secrets.cfg -type f -exec chmod 600 {} +
+}
+
+# Every secrets.cfg under `home` that its group or others may read, one per line; none is the
+# answer the stack checks for once the client has started.
+open_client_secrets() {
+  local home="$1"
+  [[ -d "$home" ]] || return 0
+  find "$home" -name secrets.cfg -type f \( -perm -040 -o -perm -020 -o -perm -010 -o -perm -004 -o -perm -002 -o -perm -001 \)
+}
+
+# A POST of this stack's own to its panel: the run token goes in X-Panel-Token, read from its file
+# by the shell itself and handed to curl on stdin, so no command line or process list shows it.
+stack_post() {
+  local url="$1" body="$2"
+  printf 'X-Panel-Token: %s\n' "$(tr -d '[:space:]' < "$RUN_TOKEN")" \
+    | curl -s -X POST -H @- -H 'Content-Type: application/json' -d "$body" "$url"
+}
+
+# $MCP_E2E_RUN_TOKEN_FILE lets a caller that drives the stack (mcp-duel) hold the token too.
+RUN_TOKEN="${MCP_E2E_RUN_TOKEN_FILE:-$TMP/panel-run-token}"
+make_run_token "$RUN_TOKEN" || { echo "mcp-e2e: could not make the run token ($RUN_TOKEN)" >&2; exit 1; }
 
 # The panel: mcp-panel from tools/research/mcp-rhai (I0035; server.py, its Python predecessor, is
 # gone). One cargo build makes it and mcp-rhai, which runs the director and the other helpers; in a
@@ -228,7 +271,7 @@ export MCP_PANEL="$PANEL_IMPL"
 cargo build --offline --release --quiet --manifest-path "$ROOT_DIR/tools/research/mcp-rhai/Cargo.toml"
 PANEL_CMD=("$ROOT_DIR/tools/research/mcp-rhai/target/release/mcp-panel")
 echo "==> panel ($PANEL_IMPL) + dedicated server ($([[ ${#LOAD[@]} -gt 0 ]] && echo "savegame ${LOAD[1]}" || echo "seed $SEED"))"
-"${PANEL_CMD[@]}" --bin "$BIN" --panel-port "$PANEL_PORT" --mcp-port "$MCP_PORT" \
+"${PANEL_CMD[@]}" --bin "$BIN" --panel-port "$PANEL_PORT" --mcp-port "$MCP_PORT" --run-token-file "$RUN_TOKEN" \
   --game-port "$GAME_PORT" --seed "$SEED" ${AUTO[@]+"${AUTO[@]}"} ${PLAN[@]+"${PLAN[@]}"} ${LOAD[@]+"${LOAD[@]}"} &
 PANEL_PID=$!
 
@@ -245,12 +288,54 @@ echo "==> MCP up; control window: $URL"
 # and a windowless client;
 # every panel lists them all (GET /api/instances) and can drive any of them.
 for ((n = 2; n <= INSTANCES; n++)); do
-  "${BASH_SOURCE[0]}" --bin "$BIN" --no-gui --no-browser --null-client --seed "$((SEED + n))" \
+  MCP_E2E_RUN_TOKEN_FILE="" "${BASH_SOURCE[0]}" --bin "$BIN" --no-gui --no-browser --null-client --seed "$((SEED + n))" \
     > "$TMP/instance-$n.log" 2>&1 &
   EXTRA_PIDS+=($!)
   echo "==> instance $n of $INSTANCES starting (log $TMP/instance-$n.log)"
 done
-[[ "$BROWSER" == 1 ]] && open "$URL"
+# register_owner_approver URL CLIENT_ID SECRET_FILE: makes the owner's client an in-game approver
+# through the panel's owner route POST /api/approvers (/api/console refuses every approvers line,
+# #258). The secret comes from the owner's own 0600 file; curl reads the header from stdin, so the
+# secret is never in a command line, a process list or this script's output.
+# Tested by tools/research/test_mcp_e2e_approver.py, which runs this function as written here.
+register_owner_approver() {
+  local url="$1" id="$2" file="$3" reg
+  if [[ -r "$file" && -s "$file" ]]; then
+    reg="$(printf 'X-Panel-Owner: %s\n' "$(tr -d '[:space:]' < "$file")" \
+      | curl -s -X POST -H @- -H 'Content-Type: application/json' -d "{\"add\":$id}" "$url/api/approvers" \
+      | jq -r '.error // ([.output[]? | select(test("approver"))] | last) // empty' 2>/dev/null || true)"
+    echo "==> approver: the owner's client #$id (${reg:-no answer})"
+  else
+    echo "mcp-e2e: --coplay: no owner secret file ($file), so the owner's client is no approver; approve in the panel" >&2
+  fi
+}
+
+# The owner's browser signs in by opening the panel with the owner secret once (the cookie it sets
+# is what Approve and auto-approve check). The secret is read from the owner's own 0600 file, which
+# mcp-panel keeps stable across restarts, and never printed; without the file the plain URL opens.
+# The owner's browser signs in through a one-time link (POST /api/owner/once with the secret on
+# curl's stdin): `?once=<nonce>` sets the cookie once within a minute and redirects to the page
+# without the query, so the secret is in no URL, browser history or process list. Without the file
+# (or a panel that makes no link) the plain URL opens.
+open_owner_page() {
+  local url="$1" file="$2" once=""
+  if [[ -r "$file" && -s "$file" ]]; then
+    once="$(printf 'X-Panel-Owner: %s\n' "$(tr -d '[:space:]' < "$file")" \
+      | curl -s -X POST -H @- -H 'Content-Type: application/json' -d '{}' "$url/api/owner/once" \
+      | jq -r '.once // empty' 2>/dev/null || true)"
+  fi
+  if [[ -n "$once" ]]; then
+    "${OPEN_CMD:-open}" "$url/?once=$once"
+    echo "==> the panel opened in your browser, signed in as the owner (a one-time link; the secret stays in $file)"
+  else
+    "${OPEN_CMD:-open}" "$url"
+  fi
+}
+
+OWNER_SECRET_FILE="${PRISMATIC_PANEL_OWNER_SECRET_FILE:-$HOME/.config/prismatic/panel-owner-secret}"
+if [[ "$BROWSER" == 1 ]]; then
+  open_owner_page "$URL" "$OWNER_SECRET_FILE"
+fi
 
 if [[ "$GUI" == 1 ]]; then
   # Full screen at the display's size unless --window WxH asks for a window.
@@ -288,7 +373,7 @@ if [[ "$GUI" == 1 ]]; then
     done
     [[ -n "$BOT_COMPANY" ]] || { echo "mcp-e2e: --coplay: no bot company appeared in 120 s" >&2; exit 1; }
     JOIN=$((BOT_COMPANY + 1))
-    OPENED="$(curl -s -X POST -H 'Content-Type: application/json' -d "{\"command\":\"research_coplay allow $JOIN\"}" "$URL/api/console" \
+    OPENED="$(stack_post "$URL/api/console" "{\"command\":\"research_coplay allow $JOIN\"}" \
       | jq -r '.output[]? | select(startswith("research_coplay"))' 2>/dev/null || true)"
     grep -Eq "open=\[([0-9]+,)*$JOIN(,[0-9]+)*\]" <<<"$OPENED" \
       || { echo "mcp-e2e: --coplay: the server did not open company $JOIN (${OPENED:-no answer}; a build without research_coplay?)" >&2; exit 1; }
@@ -301,7 +386,10 @@ if [[ "$GUI" == 1 ]]; then
   fi
   # Supervised: the client comes back whenever it exits (closed window, crash) while the panel runs;
   # its autoexec.scr writes a fresh token file each time, which the director rereads on every call.
+  # Under umask 077: what the client writes (its secrets.cfg, with the approver key) only the owner reads.
+  seal_client_home "$CHOME"
   (
+    umask 077
     while kill -0 "$PANEL_PID" 2>/dev/null; do
       # -I on every start: the client saves its config on exit, so a set picked once in Game
       # Options would otherwise stick to every later start of this run.
@@ -310,8 +398,11 @@ if [[ "$GUI" == 1 ]]; then
       # Bring it to the front (a full-screen window opens on a Space of its own on macOS), and
       # attach it to the panel, which shows and drives its view.
       for ((j = 0; j < 30; j++)); do [[ -s "$VIEW_TOKEN" ]] && break; sleep 1; done
+      seal_client_home "$CHOME"
+      OPEN_SECRETS="$(open_client_secrets "$CHOME")"
+      [[ -z "$OPEN_SECRETS" ]] || echo "mcp-e2e: readable beyond the owner: $OPEN_SECRETS" >&2
       osascript -e "tell application \"System Events\" to set frontmost of (first process whose unix id is $CPID) to true" >/dev/null 2>&1 || true
-      curl -s -X POST -H 'Content-Type: application/json' -d "{\"token_file\":\"$VIEW_TOKEN\"}" "$URL/api/view/attach" >/dev/null || true
+      stack_post "$URL/api/view/attach" "{\"token_file\":\"$VIEW_TOKEN\"}" >/dev/null || true
       # `|| rc=$?`: under set -e a crashed client (wait returns 134) used to end this loop, so the
       # supervisor stopped restarting exactly when it was needed (seen 2026-11-22).
       rc=0; wait "$CPID" || rc=$?
@@ -321,6 +412,28 @@ if [[ "$GUI" == 1 ]]; then
     done
   ) &
   GUI_PID=$!
+  # Who approves in a co-play game (research/coplay.md "Who approves"; the owner's decision of
+  # 2026-11-22): the owner's own client, unarmed, registered on the server as an approver, so the
+  # control window, the toolbar, the console and the chat decide for it. An armed client takes
+  # scripted input, so it is never registered: with --arm-input the owner approves in the panel.
+  if [[ "$COPLAY" == 1 && "$ARM_INPUT" == 1 ]]; then
+    echo "    --arm-input: the owner's client takes scripted input, so it is not an approver; approve in the panel ($URL)"
+  elif [[ "$COPLAY" == 1 ]]; then
+    OWNER_ID=""
+    for ((i = 0; i < 60; i++)); do
+      OWNER_ID="$(stack_post "$URL/api/console" '{"command":"clients"}' \
+        | jq -r '.output[]?' 2>/dev/null | sed -nE "s/^Client #([0-9]+) +name: 'owner' .*/\1/p" || true)"
+      OWNER_ID="${OWNER_ID%%$'\n'*}"
+      [[ -n "$OWNER_ID" ]] && break
+      sleep 1
+    done
+    if [[ -n "$OWNER_ID" ]]; then
+      # /api/console refuses every approvers line (#258): the owner's route registers it.
+      register_owner_approver "$URL" "$OWNER_ID" "$OWNER_SECRET_FILE"
+    else
+      echo "mcp-e2e: --coplay: the owner's client did not join within 60 s; no approver registered (approve in the panel)" >&2
+    fi
+  fi
   RHAI="$ROOT_DIR/tools/research/mcp-rhai/target/release/mcp-rhai"
   if [[ "$DIRECTOR" == 1 && -x "$RHAI" ]]; then
     for ((i = 0; i < 60; i++)); do [[ -s "$VIEW_TOKEN" ]] && break; sleep 1; done
@@ -328,24 +441,24 @@ if [[ "$GUI" == 1 ]]; then
       echo "==> director (camera), narrator (chat and news), steward (asks you in the game) and ask relay (answers you)"
       # Supervised the same way: a helper that stops is started again.
       ( while kill -0 "$PANEL_PID" 2>/dev/null; do
-          MCP_VIEW_TOKEN="$VIEW_TOKEN" "$RHAI" --panel "$URL" "$PANEL_DIR/rhai/director.rhai" >> "$TMP/director.log" 2>&1
+          MCP_VIEW_TOKEN="$VIEW_TOKEN" "$RHAI" --panel "$URL" --panel-token-file "$RUN_TOKEN" "$PANEL_DIR/rhai/director.rhai" >> "$TMP/director.log" 2>&1
           sleep 3
         done ) &
       HELPER_PIDS+=($!)
       ( while kill -0 "$PANEL_PID" 2>/dev/null; do
-          MCP_PANEL_URL="$URL" "$RHAI" --panel "$URL" "$PANEL_DIR/rhai/narrator.rhai" >> "$TMP/narrator.log" 2>&1
+          MCP_PANEL_URL="$URL" "$RHAI" --panel "$URL" --panel-token-file "$RUN_TOKEN" "$PANEL_DIR/rhai/narrator.rhai" >> "$TMP/narrator.log" 2>&1
           sleep 3
         done ) &
       HELPER_PIDS+=($!)
       ( while kill -0 "$PANEL_PID" 2>/dev/null; do
-          "$RHAI" --panel "$URL" "$PANEL_DIR/rhai/steward.rhai" >> "$TMP/steward.log" 2>&1
+          "$RHAI" --panel "$URL" --panel-token-file "$RUN_TOKEN" "$PANEL_DIR/rhai/steward.rhai" >> "$TMP/steward.log" 2>&1
           sleep 3
         done ) &
       HELPER_PIDS+=($!)
       # What the owner asks in the game (the toolbar's Ask item, or plan/ask/do in the ~ console)
       # is queued in the client's openttd://ui/requests; the relay answers it through the planner.
       ( while kill -0 "$PANEL_PID" 2>/dev/null; do
-          MCP_VIEW_TOKEN="$VIEW_TOKEN" "$RHAI" --panel "$URL" "$PANEL_DIR/rhai/ask_relay.rhai" >> "$TMP/ask_relay.log" 2>&1
+          MCP_VIEW_TOKEN="$VIEW_TOKEN" "$RHAI" --panel "$URL" --panel-token-file "$RUN_TOKEN" "$PANEL_DIR/rhai/ask_relay.rhai" >> "$TMP/ask_relay.log" 2>&1
           sleep 3
         done ) &
       HELPER_PIDS+=($!)
@@ -367,13 +480,15 @@ if [[ "$GUI" == 0 && "$NULL_CLIENT" == 1 ]]; then
   printf 'prismatic_mcp start %s %s\n' "$(any_port)" "$NULL_TOKEN" > "$NPD/scripts/autoexec.scr"
   printf '[network]\nclient_name = cluster-client\n[gui]\nautosave = off\n' > "$TMP/null-client.cfg"
   echo "==> windowless client (null video driver, own MCP) joining 127.0.0.1:$GAME_PORT as a spectator"
+  seal_client_home "$NHOME"
   (
+    umask 077
     while kill -0 "$PANEL_PID" 2>/dev/null; do
       HOME="$NHOME" "$BIN" -v null:ticks=2000000000 -s null -m null -c "$TMP/null-client.cfg" \
         -n "127.0.0.1:$GAME_PORT#255" >> "$TMP/null-client.log" 2>&1 &
       CPID=$!
       for ((j = 0; j < 60; j++)); do [[ -s "$NULL_TOKEN" ]] && break; sleep 1; done
-      curl -s -X POST -H 'Content-Type: application/json' -d "{\"token_file\":\"$NULL_TOKEN\"}" "$URL/api/view/attach" >/dev/null || true
+      stack_post "$URL/api/view/attach" "{\"token_file\":\"$NULL_TOKEN\"}" >/dev/null || true
       rc=0; wait "$CPID" || rc=$?   # a crash must not end the loop under set -e (see the GUI loop)
       echo "client exited with $rc; restarting in 3 s" >> "$TMP/null-client.log"
       rm -f "$NULL_TOKEN"
@@ -381,6 +496,44 @@ if [[ "$GUI" == 0 && "$NULL_CLIENT" == 1 ]]; then
     done
   ) &
   GUI_PID=$!
+fi
+
+# The lineup of a new world (--lineup): every other company's AI, started after the bot's own
+# company exists, so the bot keeps the first company. A loaded game keeps the AIs it saved.
+if [[ -n "$LINEUP" && ${#LOAD[@]} -eq 0 ]]; then
+  for ((i = 0; i < 300; i++)); do curl -s "$URL/api/bots" | jq -e '.running | length >= 1' >/dev/null 2>&1 && break; sleep 1; done
+  IFS=',' read -r -a LINEUP_AIS <<<"$LINEUP"
+  for ai in "${LINEUP_AIS[@]}"; do
+    ai="$(sed -E 's/^ +| +$//g' <<<"$ai")"
+    [[ -n "$ai" ]] || continue
+    before="$(curl -s "$URL/api/bots" | jq '.running | length' 2>/dev/null || echo 0)"
+    stack_post "$URL/api/console" "$(jq -nc --arg c "start_ai \"$ai\"" '{command:$c}')" >/dev/null || true
+    started=0
+    for ((j = 0; j < 30; j++)); do
+      now="$(curl -s "$URL/api/bots" | jq '.running | length' 2>/dev/null || echo 0)"
+      if [[ "$now" -gt "$before" ]]; then started=1; break; fi
+      sleep 1
+    done
+    if [[ "$started" == 1 ]]; then echo "==> lineup: $ai started"; else echo "mcp-e2e: lineup: $ai did not start (not installed? list_ai)" >&2; fi
+  done
+fi
+
+# The services a co-play game runs (research/coplay.md "Services"): the arena fills the other
+# companies (unless --lineup names them), replan re-plans the bot every game month, and the
+# monitors watch every company without changing the game: the watchdog (a stall and why), the build
+# audit, the rail monitor (advice from the game's news) and the capital watch (money not put back
+# to work). With --lineup or --load the owner's company is the only PrismaticAI one, so the
+# leader-gap watch runs there too; in an arena the other PrismaticAI companies are rivals', and
+# gap_watch tells and proposes only for the owner's company once #319 is on master. Started here,
+# never by hand; MCP_SERVICES names another list (empty: none).
+MONITORS="watchdog build_audit rail_monitor capital_watch"
+DEFAULT_SERVICES="arena replan $MONITORS"
+[[ -n "$LINEUP" || ${#LOAD[@]} -gt 0 ]] && DEFAULT_SERVICES="replan $MONITORS gap_watch"
+if [[ "$COPLAY" == 1 ]]; then
+  for svc in ${MCP_SERVICES-$DEFAULT_SERVICES}; do
+    out="$(stack_post "$URL/api/services/start" "{\"name\":\"$svc\"}" || true)"
+    if grep -q '"running": true' <<<"$out"; then echo "==> service $svc started"; else echo "mcp-e2e: service $svc did not start: ${out:-no answer}" >&2; fi
+  done
 fi
 
 echo "==> running. Ctrl-C stops everything."

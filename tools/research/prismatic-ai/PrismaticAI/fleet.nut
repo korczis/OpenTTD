@@ -4,7 +4,7 @@
  * - A route is the set of stations in a vehicle's orders. For each route, the cargo waiting at its
  *   stations (AIStation.GetCargoWaiting) is compared with one vehicle's capacity: when more than 1.5
  *   loads wait and money is above the reserve, one more vehicle is cloned with shared orders, up to
- *   a cap per type (road 8, air 4). Trains are not added here: a rail line's trains and wagons are
+ *   a cap per type (road 8, air 4, ships ships_cap). Trains are not added here: a rail line's trains and wagons are
  *   the Rhai steward's targets, which lines.nut ReconcileLines carries out up to the line's
  *   trains_max, the trains its two-platform termini hold without a meeting on the single track.
  * - Too many vehicles: on a two-stop route the game's link graph gives the planned monthly flow
@@ -32,6 +32,7 @@ function PrismaticAI::DepotFor(v) {
 	local type = AIVehicle.GetVehicleType(v);
 	local first = AIOrder.GetOrderDestination(v, 0);
 	if (type == AIVehicle.VT_AIR) return AIAirport.GetHangarOfAirport(first);
+	if (type == AIVehicle.VT_WATER) return PrismaticAI.ShipDepotFor(v); /* ships.nut */
 	if (type != AIVehicle.VT_ROAD) return -1;
 	local depots = AIDepotList(AITile.TRANSPORT_ROAD);
 	depots.Valuate(AIMap.DistanceManhattan, first);
@@ -55,6 +56,201 @@ function PrismaticAI::RouteEarns(k) {
 	return judged == 0 || profit > 0;
 }
 
+/* The setting air_add_full: how full, in percent, the planes calling at an airport of ours must fly
+ * before one more plane calls there (0: off). Read here, not in Behaviour (main.nut), because the
+ * static fleet and pair-search helpers that use it have no `b`.
+ *
+ * Why (the owner's co-play game, 2026-11-22, seed 20261122, 1979, read from openttd://vehicles):
+ * PrismaticAI's 50 planes flew 35 routes between 9 airports, a full mesh with 7-8 routes and 7-13
+ * planes at each airport; they flew 56% full over 171 tiles on average, 9 of them stood broken
+ * down, and they earned 22.5k a plane. AAAHogEx's 42 planes flew from 22 airports, one route at
+ * each, 89% full over 217 tiles, none broken down, and earned 85k a plane, on the same engine
+ * (Bakewell Luckett LB-9). The bot added planes by what a route's planes earned on average
+ * (InvestSurplus) and by a fixed 20 passengers waiting (air_add_waiting), and new routes from an
+ * airport it had (air_reuse, on once rich); each shared the same airport's passengers. A plane
+ * where the planes already fly half empty carries nobody new and pays its running cost. In a
+ * headless match (OpenTTD seed 31337, 1960-1970, against AAAHogEx and AdmiralAI) the default
+ * bot's air profit was 389k a year with 10 planes in 1963 and 250k with 49 planes on 19 routes
+ * in 1968. Waiting passengers were tried first as the measure (a full plane load at every
+ * airport of the route): it held that bot at 4 planes, because a station's rating keeps fewer
+ * passengers waiting than one 200-seat plane takes, and cost 40% of company value. */
+function PrismaticAI::AirAddFull() {
+	return max(0, AIController.GetSetting("air_add_full"));
+}
+
+/* How full, in percent of their passenger capacity, the planes among `vehicles` (vehicle ids as
+ * list keys) fly now; -1 when none of them is flying. Only a running plane counts (not one
+ * loading at a station, in a hangar or broken down): it holds the load of the leg it flies. */
+function PrismaticAI::AirLoadPercent(vehicles) {
+	local pax = PrismaticAI.PassengerCargo();
+	if (pax == -1) return -1;
+	local load = 0, cap = 0;
+	foreach (v, _ in vehicles) {
+		if (AIVehicle.GetVehicleType(v) != AIVehicle.VT_AIR || AIVehicle.GetState(v) != AIVehicle.VS_RUNNING) continue;
+		local c = AIVehicle.GetCapacity(v, pax);
+		if (c <= 0) continue;
+		cap += c;
+		load += AIVehicle.GetCargoLoad(v, pax);
+	}
+	return cap > 0 ? load * 100 / cap : -1;
+}
+
+/* Whether air route `v` (a plane on it) fills one plane more: its flying planes are at least
+ * air_add_full percent full (AirAddFull; 0, or no plane of the route flying now: yes). */
+function PrismaticAI::AirRouteHasDemand(v) {
+	local full = PrismaticAI.AirAddFull();
+	if (full == 0) return true;
+	local k = PrismaticAI.RouteKey(v);
+	local planes = AIList();
+	foreach (u, _ in AIVehicleList_Station(AIStation.GetStationID(AIOrder.GetOrderDestination(v, 0)))) {
+		if (PrismaticAI.RouteKey(u) == k) planes.AddItem(u, 0);
+	}
+	local pct = PrismaticAI.AirLoadPercent(planes);
+	return pct < 0 || pct >= full;
+}
+
+/*
+ * Yield gates (settings load_add_min, road_yield, road_probes; info.nut "Yield" block).
+ *
+ * Why (headless matches of 2026-11-22, the live game's settings, 1950-1956, seeds 15805, 2927,
+ * 31337 and 4242 against AAAHogEx, LuDiAI AfterFix, CivilAI and AdmiralAI, referee REF Q lines):
+ * - InvestSurplus judged a route by what its year-old vehicles earned on average, so a route
+ *   that earned anything above price / invest_ppv_div grew to its cap whether one more vehicle
+ *   carried anybody or not. Seed 15805: the first air route earned 109302 a year with 5 planes
+ *   (21860 each); InvestSurplus took it to 10 planes, and the 10 earned 118569 (11856 each) while
+ *   flying 28-33% full. Seed 2927: 138599 with 6 planes, 100370 with 10. On the road it added
+ *   buses to routes earning 892 to 1684 a vehicle, up to 8 on one route.
+ * - Bus routes came first: the heartbeat built one a heartbeat up to the autopilot's 30 routes,
+ *   18 by 1951 on seed 15805, while the company's 23 to 42 road vehicles earned 7.3k to 13.5k
+ *   a year between them, a few hundred each, and the second air route waited until 1954-55 for
+ *   money and loan headroom.
+ *
+ * RouteLoad measures how full a route's vehicles run: every heartbeat it samples the cargo
+ * aboard each running vehicle against its capacity, as a decaying sum per route, so one empty
+ * leg does not decide. RoadPays decides whether another bus route is worth building from what
+ * the company's year-old road vehicles earned last year against their price.
+ */
+
+/* Route key -> {load, cap, unit}: the decaying sums RouteLoad reads (SampleRouteLoads). */
+ROUTE_LOAD <- {};
+/* Each heartbeat the old sums count 7/8, so about the last 8 heartbeats weigh most. */
+const ROUTE_LOAD_KEEP = 7;
+/* A route's load is judged once its decaying capacity sum reaches this many halves of the
+ * biggest capacity sampled on it in one heartbeat (about three heartbeats of it running). */
+const ROUTE_LOAD_MIN_LOADS = 6;
+
+/* Samples the cargo aboard every running road vehicle, plane and ship of ours into ROUTE_LOAD.
+ * Called once a heartbeat (ManageFleet). */
+function PrismaticAI::SampleRouteLoads() {
+	local seen = {};
+	foreach (v, _ in AIVehicleList()) {
+		local type = AIVehicle.GetVehicleType(v);
+		if (type != AIVehicle.VT_ROAD && type != AIVehicle.VT_AIR && type != AIVehicle.VT_WATER) continue;
+		if (AIVehicle.GetState(v) != AIVehicle.VS_RUNNING) continue;
+		local cargo = AIEngine.GetCargoType(AIVehicle.GetEngineType(v));
+		local cap = AIVehicle.GetCapacity(v, cargo);
+		if (cap <= 0) continue;
+		local k = PrismaticAI.RouteKey(v);
+		if (k == "") continue;
+		if (!seen.rawin(k)) seen[k] <- [0, 0];
+		seen[k][0] += AIVehicle.GetCargoLoad(v, cargo);
+		seen[k][1] += cap;
+	}
+	foreach (k, s in seen) {
+		if (!ROUTE_LOAD.rawin(k)) ROUTE_LOAD[k] <- {load = 0, cap = 0, unit = 0};
+		local r = ROUTE_LOAD[k];
+		r.load = r.load * ROUTE_LOAD_KEEP / 8 + s[0];
+		r.cap = r.cap * ROUTE_LOAD_KEEP / 8 + s[1];
+		r.unit = max(r.unit, s[1]);
+	}
+}
+
+/* How full, in percent, route `k` (RouteKey) ran over the recent heartbeats; -1 while too little
+ * was sampled to say. */
+function PrismaticAI::RouteLoad(k) {
+	if (!ROUTE_LOAD.rawin(k)) return -1;
+	local r = ROUTE_LOAD[k];
+	if (r.cap <= 0 || 2 * r.cap < ROUTE_LOAD_MIN_LOADS * r.unit) return -1;
+	return r.load * 100 / r.cap;
+}
+
+/* Whether route `k` takes one vehicle more by its load: it ran at least load_add_min percent full,
+ * or it was not sampled enough to say (load_add_min 0, the default: always). At 50 the gate kept
+ * planes off routes that still paid: 24 replayed 20-year arena matches on 11411cdc4d gave
+ * load_add_min=0 +29.6% geometric company value (22 of 24 better, 0.88 to 2.03) and 332 more planes
+ * (2026-11-23). The 1950-1956 single matches it was tuned on had towns too small to fill a plane. */
+function PrismaticAI::RouteFillsMore(k) {
+	local min_pct = max(0, AIController.GetSetting("load_add_min"));
+	if (min_pct == 0) return true;
+	local pct = PrismaticAI.RouteLoad(k);
+	return pct < 0 || pct >= min_pct;
+}
+
+/* Whether another bus route is worth building (setting road_yield, percent; 0: always). Once any
+ * road vehicle of ours is a year old: those vehicles earned, last year, at least road_yield percent
+ * of their price between them. Before that: fewer than road_probes road routes run, so the first
+ * ones show what the road earns on this map before more money goes into it. */
+function PrismaticAI::RoadPays() {
+	local pct = max(0, AIController.GetSetting("road_yield"));
+	if (pct == 0) return true;
+	local profit = 0, price = 0, judged = 0, routes = {};
+	foreach (v, _ in AIVehicleList()) {
+		if (AIVehicle.GetVehicleType(v) != AIVehicle.VT_ROAD) continue;
+		routes[PrismaticAI.RouteKey(v)] <- true;
+		if (AIVehicle.GetAge(v) < 365) continue;
+		profit += AIVehicle.GetProfitLastYear(v);
+		price += AIEngine.GetPrice(AIVehicle.GetEngineType(v));
+		judged++;
+	}
+	if (judged == 0) return routes.len() < max(0, AIController.GetSetting("road_probes"));
+	return profit * 100 >= pct * price;
+}
+
+/* The game year RoadReport last logged. */
+ROAD_REPORT_YEAR <- -1;
+
+/* Once a game year, the road fleet's yield in the log, like AirReport: per road route its
+ * vehicles, the distance between its first two stops, whether both are in one town, how full it
+ * ran (RouteLoad) and last year's profit per vehicle a year old; then the company's total and
+ * RoadPays. RESEARCH-ONLY observability: it reads and logs, never acts. */
+function PrismaticAI::RoadReport() {
+	local year = AIDate.GetYear(AIDate.GetCurrentDate());
+	if (year == ROAD_REPORT_YEAR) return;
+	ROAD_REPORT_YEAR = year;
+	local routes = {}, n = 0, judged = 0, profit = 0, price = 0;
+	foreach (v, _ in AIVehicleList()) {
+		if (AIVehicle.GetVehicleType(v) != AIVehicle.VT_ROAD) continue;
+		local k = PrismaticAI.RouteKey(v);
+		if (!routes.rawin(k)) routes[k] <- {sample = v, n = 0, judged = 0, profit = 0};
+		local r = routes[k];
+		r.n++;
+		n++;
+		if (AIVehicle.GetAge(v) < 365) continue;
+		local p = AIVehicle.GetProfitLastYear(v);
+		r.judged++;
+		r.profit += p;
+		judged++;
+		profit += p;
+		price += AIEngine.GetPrice(AIVehicle.GetEngineType(v));
+	}
+	if (n == 0) return;
+	foreach (k, r in routes) {
+		local v = r.sample, tiles = [];
+		for (local i = 0; i < AIOrder.GetOrderCount(v) && tiles.len() < 2; i++) {
+			local st = AIStation.GetStationID(AIOrder.GetOrderDestination(v, i));
+			if (AIStation.IsValidStation(st)) tiles.push(AIStation.GetLocation(st));
+		}
+		local dist = tiles.len() >= 2 ? AIMap.DistanceManhattan(tiles[0], tiles[1]) : 0;
+		local kind = (tiles.len() >= 2 && AITile.GetClosestTown(tiles[0]) == AITile.GetClosestTown(tiles[1])) ? "town" : "intercity";
+		AILog.Info("PrismaticAI: road report " + year + ": route " + k + " " + kind + " " + dist + " tiles, " + r.n + " vehicle(s) running " +
+			PrismaticAI.RouteLoad(k) + "% full, " + r.judged + " a year old, " + (r.judged > 0 ? r.profit / r.judged : 0) + " a vehicle last year (price " +
+			AIEngine.GetPrice(AIVehicle.GetEngineType(v)) + ")");
+	}
+	AILog.Info("PrismaticAI: road report " + year + ": " + n + " vehicle(s) on " + routes.len() + " route(s), " + judged + " a year old earned " + profit +
+		" last year, " + (judged > 0 ? profit / judged : 0) + " a vehicle, " + (price > 0 ? profit * 100 / price : 0) + "% of their price; another route: " +
+		(PrismaticAI.RoadPays() ? "yes" : "no"));
+}
+
 /* Surplus to put to work (steward on): money above this many reserves, and above the setting
  * invest_min, funds more vehicles. */
 const INVEST_SURPLUS_RESERVES = 20;
@@ -62,7 +258,7 @@ const INVEST_SURPLUS_RESERVES = 20;
 /* Put idle money to work: one more vehicle on the route whose judged vehicles (a year old) earned
  * the most per vehicle last year, while that is above a third of the vehicle's price and the route
  * is under its cap. The winner of the LAN AI battle grew its fleet tenfold while PrismaticAI sat on
- * millions with ~30 vehicles; waiting cargo alone never called for more. Road and air only: rail
+ * millions with ~30 vehicles; waiting cargo alone never called for more. Road, air and water: rail
  * lines grow through the steward's targets (lines.nut, steward.nut). */
 function PrismaticAI::InvestSurplus(b) {
 	local money = AICompany.GetBankBalance(AICompany.COMPANY_SELF);
@@ -74,7 +270,7 @@ function PrismaticAI::InvestSurplus(b) {
 	for (local v = all.Begin(); !all.IsEnd(); v = all.Next()) {
 		if (this.selling.rawin(v)) continue;
 		local type = AIVehicle.GetVehicleType(v);
-		if (type != AIVehicle.VT_ROAD && type != AIVehicle.VT_AIR) continue;
+		if (type != AIVehicle.VT_ROAD && type != AIVehicle.VT_AIR && type != AIVehicle.VT_WATER) continue;
 		local k = PrismaticAI.RouteKey(v);
 		if (k == "") continue;
 		if (!routes.rawin(k)) routes[k] <- {sample = v, count = 0, profit = 0, judged = 0, type = type};
@@ -84,9 +280,15 @@ function PrismaticAI::InvestSurplus(b) {
 	}
 	local best = null, best_ppv = 0;
 	foreach (k, r in routes) {
-		if (r.judged == 0 || r.count >= ((r.type == AIVehicle.VT_AIR) ? b.invest_air_cap : b.invest_road_cap)) continue;
+		local cap = (r.type == AIVehicle.VT_AIR) ? b.invest_air_cap : ((r.type == AIVehicle.VT_WATER) ? b.ships_cap : b.invest_road_cap);
+		if (r.judged == 0 || r.count >= cap) continue;
 		/* A rich cap (rich.nut) above what the airports hold would only jam them. */
 		if (r.type == AIVehicle.VT_AIR && !PrismaticAI.RouteHasAirRoom(r.sample)) continue;
+		/* Nor where its planes already fly part empty (air_add_full, AirRouteHasDemand). */
+		if (r.type == AIVehicle.VT_AIR && !PrismaticAI.AirRouteHasDemand(r.sample)) continue;
+		/* Nor where its vehicles run part empty over the last heartbeats (load_add_min, RouteLoad):
+		 * a vehicle more there shares the same passengers and adds only its running cost. */
+		if (!PrismaticAI.RouteFillsMore(k)) continue;
 		/* At most as many unjudged vehicles (under a year old) as judged ones: the profit per vehicle
 		 * counts only the judged, so it does not fall as vehicles are added, and without this GA
 		 * g276.brainSafe1 (OpenTTD seed 1878134858, slot 0) put 50 buses on one route at 1810 a year
@@ -109,12 +311,71 @@ function PrismaticAI::InvestSurplus(b) {
 	local nv = AIVehicle.CloneVehicle(depot, best.sample, true);
 	if (AIVehicle.IsValidVehicle(nv)) {
 		AIVehicle.StartStopVehicle(nv);
+		PrismaticAI.Funnel(PrismaticAI.FunnelMode(best.type), "invested");
 		AILog.Info("PrismaticAI: invest: " + best_ppv + " a year per vehicle on route " + PrismaticAI.RouteKey(best.sample) +
 			"; added vehicle " + nv + " (" + (best.count + 1) + " on the route, money " + money + ")");
 	}
 }
 
+/* The game year AirReport last logged. */
+AIR_REPORT_YEAR <- -1;
+
+/* Once a game year, the air fleet's yield in the log: per air route its planes, the distance
+ * between its airports, the airport types, the engines and last year's profit per plane a year
+ * old, then the company's total. RESEARCH-ONLY observability: it reads and logs, never acts, so
+ * the battle's logs (battle.py ablate --log-dir) measure air income per aircraft, the gap the
+ * owner's co-play game showed (2026-11-22, seed 20261122, 1979: 17,393 a plane for PrismaticAI's
+ * 52 aircraft, 90,050 for AAAHogEx's). */
+function PrismaticAI::AirReport() {
+	local year = AIDate.GetYear(AIDate.GetCurrentDate());
+	if (year == AIR_REPORT_YEAR) return;
+	AIR_REPORT_YEAR = year;
+	local routes = {}, planes = 0, judged = 0, profit = 0, losing = 0, all = AIList();
+	foreach (v, _ in AIVehicleList()) {
+		if (AIVehicle.GetVehicleType(v) != AIVehicle.VT_AIR) continue;
+		local k = PrismaticAI.RouteKey(v);
+		if (!routes.rawin(k)) routes[k] <- {sample = v, n = 0, judged = 0, profit = 0, engines = {}, planes = AIList()};
+		local r = routes[k];
+		r.n++;
+		r.planes.AddItem(v, 0);
+		all.AddItem(v, 0);
+		planes++;
+		r.engines[AIEngine.GetName(AIVehicle.GetEngineType(v))] <- true;
+		if (AIVehicle.GetAge(v) < 365) continue;
+		local p = AIVehicle.GetProfitLastYear(v);
+		r.judged++;
+		r.profit += p;
+		judged++;
+		profit += p;
+		if (p < 0) losing++;
+	}
+	if (planes == 0) return;
+	foreach (k, r in routes) {
+		local v = r.sample, ports = "", tiles = [];
+		for (local i = 0; i < AIOrder.GetOrderCount(v); i++) {
+			/* An order's destination tile need not be an airport tile: take one of the station's. */
+			local st = AIStation.GetStationID(AIOrder.GetOrderDestination(v, i));
+			if (!AIStation.IsValidStation(st)) continue;
+			local at = AITileList_StationType(st, AIStation.STATION_AIRPORT);
+			if (at.IsEmpty()) continue;
+			tiles.push(AIStation.GetLocation(st));
+			ports += (ports == "" ? "" : "/") + AIAirport.GetAirportType(at.Begin()) + "@" + PrismaticAI.AirRoutesAt(st);
+		}
+		local dist = tiles.len() >= 2 ? AIMap.DistanceManhattan(tiles[0], tiles[1]) : 0;
+		local engines = "";
+		foreach (e, _ in r.engines) engines += (engines == "" ? "" : ",") + e;
+		AILog.Info("PrismaticAI: air report " + year + ": route " + k + " " + dist + " tiles, airports (type@routes) " + ports +
+			", " + r.n + " plane(s) flying " + PrismaticAI.AirLoadPercent(r.planes) + "% full, " + r.judged + " a year old, " + (r.judged > 0 ? r.profit / r.judged : 0) +
+			" a plane last year (" + engines + ")");
+	}
+	AILog.Info("PrismaticAI: air report " + year + ": " + planes + " plane(s) on " + routes.len() + " route(s) flying " + PrismaticAI.AirLoadPercent(all) + "% full, " + judged +
+		" a year old earned " + profit + " last year, " + (judged > 0 ? profit / judged : 0) + " a plane, " + losing + " lost money");
+}
+
 function PrismaticAI::ManageFleet(reserve) {
+	PrismaticAI.AirReport();
+	PrismaticAI.RoadReport();
+	PrismaticAI.SampleRouteLoads();
 	local routes = {};
 	local list = AIVehicleList();
 	/* Planes per air route that are not on their way to be sold. With air_keep_last on (AIR_KEEP_LAST,
@@ -160,7 +421,8 @@ function PrismaticAI::ManageFleet(reserve) {
 		if (type == AIVehicle.VT_RAIL) continue;
 		/* Planes per air route: 4, or 8 with the steward on (autopilot): in the battle the winner ran
 		 * 10-14 planes on its first routes by 1962 and its air profit funded everything else. */
-		local cap_limit = (type == AIVehicle.VT_AIR) ? (this.steward_on ? this.air_cap : 4) : 8;
+		/* Ships: ships_cap (ships.nut). */
+		local cap_limit = (type == AIVehicle.VT_AIR) ? (this.steward_on ? this.air_cap : 4) : ((type == AIVehicle.VT_WATER) ? this.ship_cap : 8);
 		if (r.count >= cap_limit) continue;
 		local cargo = AIEngine.GetCargoType(AIVehicle.GetEngineType(v));
 		local cap = AIVehicle.GetCapacity(v, cargo);
@@ -240,6 +502,8 @@ function PrismaticAI::ManageFleet(reserve) {
 			if (flow > 0 && r.count >= (flow + monthly - 1) / monthly + 1) continue;
 		}
 		if (type == AIVehicle.VT_AIR && !PrismaticAI.RouteHasAirRoom(v)) continue;
+		if (type == AIVehicle.VT_AIR && !PrismaticAI.AirRouteHasDemand(v)) continue;
+		if (!PrismaticAI.RouteFillsMore(k)) continue; /* load_add_min, as in InvestSurplus */
 		/* Never a vehicle more on a route whose year-old vehicles lost money last year, whatever the
 		 * waiting cargo says. With air_full_load and a low air_add_waiting, GA g276.brainSafe1 (OpenTTD
 		 * seed 1878134858, slot 0) put 17 planes on 3 routes that lost 42.7k a year between them, and

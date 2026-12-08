@@ -38,7 +38,8 @@ over MCP (Streamable HTTP, JSON-RPC) on loopback. Decided in ADR 0008 (server, a
 - `src/openttd.cpp:openttd_main` → `src/prismatic_mcp/prismatic_mcp_server.cpp:Init` (no listener yet) **[fork]**.
 - `src/openttd.cpp:GameLoop` → `src/prismatic_mcp/prismatic_mcp_server.cpp:Poll`, before `NetworkGameLoop`/`StateGameLoop` **[fork]**.
 - `src/openttd.cpp:ShutdownGame` → `src/prismatic_mcp/prismatic_mcp_server.cpp:Shutdown` **[fork]**.
-- Console `prismatic_mcp start|stop|token|rotate|approvals|approve|deny|decisions`: `src/console_cmds.cpp:ConPrismaticMcp` → `src/prismatic_mcp/prismatic_mcp_server.cpp:Start`, `ApproveById`, `RotateToken` **[fork]**.
+- Console `prismatic_mcp start|stop|token|rotate|approvals|approve|deny|approve all|deny all|rule|rules|decisions`: `src/console_cmds.cpp:ConPrismaticMcp` → `src/prismatic_mcp/prismatic_mcp_server.cpp:Start`, `ApproveById`, `DecideAll`, `AddApprovalRule`, `RotateToken` **[fork]**.
+- Standing approval rules and bulk consent (ADR 0041): the pure glob, JSON matcher and `Decide` in `src/prismatic_mcp/prismatic_mcp_rules.h`; the rule list, `ApplyRules` (on every new approval) and the rules file in `src/prismatic_mcp/prismatic_mcp_server.cpp`; the control window's per-row buttons, check boxes, selectors and keyboard in `src/prismatic_mcp/prismatic_mcp_panel.cpp:ControlWindow`.
 - Request path: `src/prismatic_mcp/prismatic_mcp_server.cpp:ServiceConnection` → `HandleHttpRequest` (bearer, Origin) → `DispatchOne` → `HandleToolsCall` / resource readers.
 - Catalogue: `src/prismatic_mcp/prismatic_mcp_server.cpp:ToolsList` (plus `src/prismatic_mcp/prismatic_mcp_view.cpp:Tools` and `src/prismatic_mcp/prismatic_mcp_ui.cpp:Tools`) and `src/prismatic_mcp/prismatic_mcp_server.cpp:RESOURCES`. Measure the counts from a live server (`tools/list`, `resources/list`); do not copy them.
 - Mutation: `src/prismatic_mcp/prismatic_mcp_server.cpp:ValidateAction` → approval → `ExecuteAction` → `Command<Commands::Pause>::Post`. `src/prismatic_mcp/prismatic_mcp_server.cpp:ClearApprovals` is the one point where approvals (and anything else bound to a session or a world) are dropped: on Stop, RotateToken, a game-mode change, and a tick counter that went back.
@@ -77,7 +78,7 @@ over MCP (Streamable HTTP, JSON-RPC) on loopback. Decided in ADR 0008 (server, a
   diffs `openttd://game/state`, `openttd://companies` and `openttd://decisions` once a second into `game.*`, `company.*`,
   `vehicles.count` and `decision.*` on its bus (kinds and payloads: knowledge `the-panel-bus-carries-these-event-kinds`).
   ADR 0033 (I0080) forwards that bus to a loopback ZeroMQ PUB socket and a DuckDB store per instance, read through
-  `GET /api/bus`, `GET /api/db/tables` and read-only `/api/db/query`; ADR 0034 (proposed) has planning decisions read
+  `GET /api/bus`, `GET /api/db/tables` and read-only `/api/db/query`; ADR 0034 (accepted) has planning decisions read
   that store and publish `plan.*` events. A field added to a resource here reaches the store only through such an event or
   `game.sample`, so name it there when a decision needs its history.
 
@@ -106,7 +107,7 @@ over MCP (Streamable HTTP, JSON-RPC) on loopback. Decided in ADR 0008 (server, a
 - Neighbouring maps: [game-windows](../game-windows/README.md), [rail-road-and-infrastructure](../rail-road-and-infrastructure/README.md).
 - ADR 0004, ADR 0008, ADR 0013, ADR 0014 (all proposed); rules `project.research-code-is-gated-and-labelled`, `project.game-state-mutates-only-through-commands`, `project.mcp-surfaces-are-derived`, `project.public-api-is-exposed`.
 - Knowledge `auto-approve-is-the-owners-switch`, `fixed-loopback-ports-collide`, `gated-code-is-invisible-to-a-default-build`, `dedicated-server-stdin-startup-race`.
-- Bus and store: ADR 0033 (accepted), ADR 0034 (proposed), feature `event-bus-and-store`, workflow `a-decision-reads-the-store`, rule `project.a-tuning-claim-needs-held-start-pairs` (advisory).
+- Bus and store: ADR 0033 (accepted), ADR 0034 (accepted), feature `event-bus-and-store`, workflow `a-decision-reads-the-store`, rule `project.a-tuning-claim-needs-held-start-pairs` (advisory).
 - Research trail: `research/prismatic-mcp/README.md`, `research/prismatic-mcp/02-threat-model.md`, `research/prismatic-mcp/16-decision-contract.md`, `research/mcp-control.md`, `research/mcp-human.md`.
 
 ## Typical tasks

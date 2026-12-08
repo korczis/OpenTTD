@@ -101,6 +101,28 @@ the same content cross-linked from the top-level README, and `AGENTS.md` / `CLAU
 ground rules that apply before any of this.
 <!-- END GENERATED: prismatic-mcp-readme-cta -->
 
+## AI settings and the control that edits each
+
+`openttd://ai` (and `openttd.ai.list`) describes every setting of every company's AI as its
+`info.nut` declares it (`name`, `description`, `min`, `max`, `step`, `default`, `flags`, `labels`,
+`value`, `editable`) and adds a derived `control`, so every form draws a setting the same way: the
+web panel's My bot card (`tools/research/mcp-panel/static/bots.js`) and the game's own settings
+window. The rules live once, in `src/prismatic_mcp/prismatic_mcp_ai_control.h`:
+
+- `kind`: `toggle` for the `boolean` flag; `select` when labels name integer values, with
+  `options` `[{value, label}]` in ascending order; `range` for more than one value in at most 2000
+  steps (a step of 0 counts as 1); `number` otherwise.
+- `picker`: on a `range` or `number` whose description names a world list (`(town id`,
+  `(industry id`, `(cargo id`); a client that has that list offers its entries.
+- The place: `table {base, line, field}` for names `<base><N>_<field>` when the base has at least
+  two lines (the bare `<base>_<field>` is line 1), else `group`, the first word when another
+  setting shares it, else `general`. A name declared twice is placed by its first declaration.
+
+The panel derives the same itself only for an AI read from its `info.nut`, with no game to ask.
+`src/tests/prismatic_mcp_ai_controls.json` pins both derivations, given these settings, these
+controls: the Catch2 test `src/tests/test_prismatic_mcp_ai_control.cpp`, the panel's
+`test/bots.test.mjs` and, in a browser, `tools/research/mcp-overview-check` all read it.
+
 ## The toolbar menu (in the game)
 
 A research build adds one button to the main toolbar, after the help button: a prism drawn in the
@@ -109,7 +131,7 @@ base set's palette (no sprite of its own). Its dropdown is one table,
 
 <!-- ingame-menu:begin -->
 
-Derived from `ITEMS` in `src/prismatic_mcp/prismatic_mcp_menu.cpp` by `tools/research/prismatic-mcp-menu`: 14 items, 4 submenus. The top level lists the items without a submenu and one row per submenu; a submenu opens in place of the list, with `< Back`.
+Derived from `ITEMS` in `src/prismatic_mcp/prismatic_mcp_menu.cpp` by `tools/research/prismatic-mcp-menu`: 15 items, 4 submenus. The top level lists the items without a submenu and one row per submenu; a submenu opens in place of the list, with `< Back`.
 
 | Where | Item | Action | Target |
 |---|---|---|---|
@@ -127,11 +149,12 @@ Derived from `ITEMS` in `src/prismatic_mcp/prismatic_mcp_menu.cpp` by `tools/res
 | Hub and API > | World view | `browse` | `/viz` |
 | Hub and API > | API (Swagger) | `browse` | `/docs` |
 | Hub and API > | GraphQL schema | `browse` | `/graphql/schema` |
+| Hub and API > | Open approvals in the browser | `browse` | `panel:/#approvals` |
 
 | Action | What a click does |
 |---|---|
 | `ask` | asks for a sentence; it becomes a request of kind `ask` |
-| `browse` | opens the hub page (base `$PRISMATIC_HUB_URL`, else `http://127.0.0.1:8790`) |
+| `browse` | opens the hub page (base `$PRISMATIC_HUB_URL`, else the panel's), or for a `panel:` target the panel's (base `$PRISMATIC_PANEL_URL`, else `http://127.0.0.1:8800`) |
 | `console` | runs the console command and shows the console |
 | `request` | queues a request of that kind for the tile under the main view's centre |
 | `toggle` | calls the MCP tool with the boolean it flips, shown checked |

@@ -12,13 +12,23 @@
  *    admin network. No worker thread ever dereferences game state.
  *  - Auth is a 256-bit random bearer token generated at Start(), compared in
  *    constant time. The token is never logged and never written to openttd.cfg.
- *  - This first vertical implements: initialize, notifications/initialized, ping,
- *    resources/list, resources/read (read-only, live game state). Tools, the
- *    approval workflow and mutations are staged behind this transport; see the
- *    implementation plan. It deliberately does NOT expose any mutation yet.
+ *  - It implements initialize, notifications/initialized, ping, prompts/list,
+ *    resources/list and resources/read (live game state, read-only), and
+ *    tools/list and tools/call. Reading tools change nothing; every tool that
+ *    changes the game (openttd.cmd.<Name>, openttd.game.set_pause, the openttd.ai.*
+ *    actions, openttd.api.* with execute, openttd.decision.submit) is approval-gated: an
+ *    operator approves the exact arguments in the console, and the command is
+ *    posted through the normal, network-safe command path. In client mode (this
+ *    process is a network client) it acts only as its own company and refuses a
+ *    server-only command. Interface input (openttd.input.* and the acting
+ *    openttd.ui.* tools) runs only in a process armed with PRISMATIC_MCP_INPUT=1.
+ *    openttd://mcp/status reports what this build and process can do, derived
+ *    from the registry (ServerCapabilities()).
+ *  - The tool catalogue is research/prismatic-mcp/08-tool-catalog.md; the
+ *    resources are 07-resource-catalog.md.
  */
 
-/** @file prismatic_mcp_server.cpp Loopback MCP transport + read-only resources (research-only). */
+/** @file prismatic_mcp_server.cpp Loopback MCP transport, resources, approval-gated tools (research-only). */
 
 #include "../stdafx.h"
 
@@ -42,6 +52,12 @@
 
 #include "../3rdparty/nlohmann/json.hpp"
 #include "../core/random_func.hpp"
+#include "../core/string_consumer.hpp"
+#include "../fileio_func.h"
+#include "../settings_type.h"
+#include "../network/core/config.h"
+#include "../network/network_base.h"
+#include "../console_func.h"
 #include "../debug.h"
 #include "../rev.h"
 #include "../openttd.h"
@@ -61,10 +77,18 @@
 #include "../network/network.h"
 #include "../misc_cmd.h"
 
+#include <cstdlib>
 #include <array>
+#include <filesystem>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <deque>
 #include <functional>
 #include <charconv>
+#include <ctime>
 #include <map>
 #include <optional>
 #include <string>
@@ -166,6 +190,8 @@ json MakeEnvelope()
 	return env;
 }
 
+detail::Capabilities ServerCapabilities();
+
 json ResourceMcpStatus()
 {
 	json env = MakeEnvelope();
@@ -174,7 +200,12 @@ json ResourceMcpStatus()
 	d["endpoint"] = GetEndpoint();
 	d["bind"] = "127.0.0.1,::1";
 	d["port"] = _mcp.port;
-	d["read_only"] = true;
+	/* Derived from the registry and this process, never written: read_only is the negation of
+	 * every mutating capability (detail::MUTATING_CAPABILITIES). */
+	const detail::Capabilities caps = ServerCapabilities();
+	d["read_only"] = caps.ReadOnly();
+	d["capabilities"] = detail::CapabilitiesJson(caps);
+	d["input_armed"] = caps.input_armed;
 	d["requests_total"] = _mcp.requests_total;
 	d["requests_denied"] = _mcp.requests_denied;
 	d["active_connections"] = (uint64_t)_mcp.conns.size();
@@ -284,6 +315,7 @@ json ResourceCommands()
 }
 
 json ResourceDecisions(); // defined below, in the decision/approval section
+json ResourceApprovals(); // the same section: the one queue every approval channel reads
 
 /** Static resource catalogue. Deterministic order; each entry is read-only here. */
 struct ResourceEntry {
@@ -333,9 +365,10 @@ const auto RESOURCES = std::to_array<ResourceEntry>({
 	{"openttd://game/state", "Game state", "Mode, pause, map size and object counts", &ResourceGameState},
 	{"openttd://companies", "Companies", "All companies with basic finances (server-visible)", &ResourceCompanies},
 	{"openttd://commands", "Commands", "Every game command, derived from the command table: category, flags, parameter schemas", &ResourceCommands},
-	{"openttd://ai", "AIs", "Every company's AI with its settings as declared by its info.nut and their live values; the AIs that can be started", &ResourceAi},
+	{"openttd://ai", "AIs", "Every company's AI with its settings as declared by its info.nut, their live values and the control a form edits each with; the AIs that can be started", &ResourceAi},
 	{"openttd://ai/status", "AI status", "Every AI company's latest heartbeat line from its own script log (`<Name> heartbeat: key=value ...`), split into fields: an integer when the value is one, else its text; no field is named by the server; lines_since counts the lines logged after it", &ResourceAiStatus},
 	{"openttd://decisions", "Decisions", "Provenance trace: decision -> approval -> command -> observed verdict", &ResourceDecisions},
+	{"openttd://approvals", "Approvals", "The one approval queue (ADR 0038): every approval this server holds, pending first, with its tool, arguments, state and expiry; approving one executes it here", &ResourceApprovals},
 	{"openttd://towns", "Towns", "Every town: id, name, tile, x/y, population, growth, exclusivity, noise, and per company its exact rating, statue, months unwanted and active/idle stations near the town (scroll_to a town by id; research/mechanisms/town-authority.md)", &ResourceTowns},
 	{"openttd://map", "Map", "The whole map: tile types, heights and owners, one string per row, encoding included", &ResourceMap},
 	{"openttd://stations", "Stations", "Every station: id, name, tile, x/y, owner, facilities, town", &ResourceStations},
@@ -551,10 +584,31 @@ struct PendingApproval {
 	std::string arg_digest;      ///< FNV-1a of tool + canonical args; shown/recorded, not the binding.
 	std::string canonical_args;  ///< the exact serialized args this approval binds to, together with `tool` (collision-free, unlike the 64-bit digest).
 	std::string args_summary;    ///< Human-readable, shown in the console approval prompt.
+	std::string mcp_tool;        ///< the MCP tool as it was called (openttd.ai.set_setting), for openttd://approvals
+	std::string mcp_args;        ///< its arguments as called, serialized
+	uint64_t superseded_by = 0;  ///< the newer approval that withdrew this one (state Denied), else 0
+	std::string settled_by;      ///< "deadline keep" / "deadline approve (approver in company N)" when the deadline settled it, else empty
+	bool approver_at_creation = false; ///< a registered approver played the company it names when it was asked (detail::ApproverSeats)
 	uint64_t created_tick = 0;
 	uint64_t expiry_tick = 0;
 	ApprovalState state = ApprovalState::Pending;
 };
+
+} // anonymous namespace
+/* Defined below, with the chat channel and the approvers, outside the anonymous namespace. */
+static int CompanyOf(const PendingApproval &a);
+static std::vector<detail::ApproverSeat> CurrentApproverSeats();
+static bool ChatDecidable(const PendingApproval &a);
+namespace {
+
+/** One change of who approves from where: an approver joined or left a company, or its key was connected twice. */
+struct ApproverEvent {
+	uint64_t tick = 0;
+	std::string change; ///< "joined", "left" or "shared"
+	detail::ApproverSeat seat;
+};
+static std::vector<ApproverEvent> _approver_events; ///< the last MAX_APPROVER_EVENTS, oldest first (openttd://approvals)
+static constexpr size_t MAX_APPROVER_EVENTS = 32;
 
 /** Bounded provenance record: decision -> approval -> command -> observed verdict. */
 struct ProvenanceRecord {
@@ -565,6 +619,7 @@ struct ProvenanceRecord {
 	std::string command_result;   ///< "queued", then "succeeded"/"failed"; "rejected" when never queued
 	std::string verdict;          ///< PENDING_OBSERVATION until the command has run, then VERIFIED_* / EXECUTED_UNVERIFIED
 	std::string verification;     ///< what the verdict rests on: "observed_state" or "command_result"
+	std::string approved_via;     ///< the channel that gave the approval: "console", "chat client <id> company <n>" (ADR 0038)
 	std::string error;            ///< the command's error text, when it failed
 	int64_t cost = 0;             ///< the executed command's cost (internal currency)
 	std::string actor;            ///< "server", "deity" or the company id
@@ -584,6 +639,8 @@ uint64_t _next_decision_id = 1;
 constexpr size_t MAX_APPROVALS = 64;
 constexpr size_t MAX_PROVENANCE = 128;
 constexpr uint64_t APPROVAL_TTL_TICKS = 100000; ///< generous; the operator approves interactively
+/** The operator's deadline policy (detail::DeadlinePolicy): one game month, verdict keep, until changed. */
+detail::DeadlinePolicy _deadline_policy;
 
 /** FNV-1a 64-bit digest of tool+args, via the shared pure helper. */
 std::string ArgDigest(std::string_view tool, const json &args)
@@ -601,6 +658,45 @@ PendingApproval *FindApproval(uint64_t id)
 {
 	for (auto &a : _approvals) if (a.id == id) return &a;
 	return nullptr;
+}
+
+/** The owner's standing rules, in id order (ADR 0041; their lifecycle is below, with ApplyRules). */
+std::vector<Rules::Rule> _rules;
+uint64_t _next_rule_id = 1;
+
+/** The rules' verdict on one approval. */
+Rules::Verdict RuleVerdict(const PendingApproval &a, const json &args)
+{
+	return Rules::Decide(_rules, Rules::Subject{a.mcp_tool, a.tool, args});
+}
+
+/**
+ * Why an unattended channel (Rules::Unattended: the auto-approve loop, a rule from the rules file)
+ * may not approve an approval, by the condition #264 put on the deadline's approve: only one
+ * company's own action, for a company a registered approver played when it was asked and plays
+ * now (approver_at_creation, detail::ApproverPlays).
+ * @param a The approval.
+ * @param via The channel that would approve it.
+ * @return Why not; empty when it may.
+ */
+std::string UnattendedHold(const PendingApproval &a, std::string_view via)
+{
+	if (!Rules::Unattended(via)) return {};
+	const int company = CompanyOf(a);
+	const bool chat_scoped = ChatDecidable(a);
+	const bool approver_company = a.approver_at_creation && detail::ApproverPlays(CurrentApproverSeats(), company);
+	if (Rules::UnattendedMayApprove(via, chat_scoped, company, approver_company)) return {};
+	if (!chat_scoped) return fmt::format("held: {} approves only one company's own action", via == "file" ? "a rule from the rules file" : "the auto channel");
+	if (company < 0) return "held: it names no company";
+	return fmt::format("held: no registered approver plays company {}", company);
+}
+
+/** Whether the verdict's rule decides the approval now: a deny rule always; an allow rule unless it expired or an unattended rule is held. */
+bool RuleDecidesNow(const PendingApproval &a, const Rules::Verdict &v, uint64_t now)
+{
+	if (v.decides == nullptr) return false;
+	if (v.decides->effect == Rules::Effect::Deny) return true;
+	return now <= a.expiry_tick && UnattendedHold(a, v.decides->created_via).empty();
 }
 
 using detail::IsKnownActionType;
@@ -629,12 +725,146 @@ json ResourceDecisions()
 			{"decision_id", p.decision_id}, {"approval_id", p.approval_id},
 			{"action_type", p.action_type}, {"arg_digest", p.arg_digest},
 			{"command_result", p.command_result}, {"verdict", p.verdict},
-			{"verification", p.verification}, {"error", p.error}, {"cost", p.cost}, {"actor", p.actor},
+			{"verification", p.verification}, {"approved_via", p.approved_via}, {"error", p.error}, {"cost", p.cost}, {"actor", p.actor},
 			{"requested_tick", p.requested_tick}, {"observed_tick", p.observed_tick},
 		});
 	}
 	env["data"] = json{{"decisions", std::move(arr)}};
 	return env;
+}
+
+/** The one approval queue (ADR 0038): what every channel (the panel, the console, a client's chat)
+ * reads instead of keeping a copy. Pending approvals first, oldest first; then the decided ones. */
+json ResourceApprovals()
+{
+	json env = MakeEnvelope();
+	uint64_t now = (uint64_t)TimerGameTick::counter;
+	json arr = json::array();
+	for (int pass = 0; pass < 2; pass++) {
+		for (const auto &a : _approvals) {
+			if ((a.state == ApprovalState::Pending) != (pass == 0)) continue;
+			const char *st = a.state == ApprovalState::Pending ? "pending" : a.state == ApprovalState::Approved ? "approved"
+				: a.state == ApprovalState::Denied ? "denied" : "consumed";
+			arr.push_back({{"id", a.id}, {"action", a.tool}, {"tool", a.mcp_tool},
+				{"args", json::parse(a.mcp_args.empty() ? a.canonical_args : a.mcp_args, nullptr, false)},
+				{"state", a.superseded_by != 0 ? "superseded" : st}, {"superseded_by", a.superseded_by}, {"expired", a.state == ApprovalState::Pending && now > a.expiry_tick},
+				{"created_tick", a.created_tick}, {"expires_tick", a.expiry_tick},
+				{"deadline_tick", detail::DeadlineTick(a.created_tick, _deadline_policy.ticks).value_or(0)},
+				{"approver_at_creation", a.approver_at_creation}, {"settled_by", a.settled_by}});
+			if (a.state == ApprovalState::Pending) {
+				Rules::Verdict v = RuleVerdict(a, json::parse(a.canonical_args, nullptr, false));
+				if (const Rules::Rule *r = v.decides != nullptr ? v.decides : v.blocked; r != nullptr) {
+					arr.back()["matched_rule"] = {{"id", r->id}, {"effect", Rules::EffectName(r->effect)}, {"decides", v.decides == r && RuleDecidesNow(a, v, now)}};
+				}
+			}
+		}
+	}
+	json rules = json::array();
+	for (const auto &r : _rules) rules.push_back(Rules::ToJson(r));
+	/* Where registered approvers play now: the companies the deadline's approve may stand in for. */
+	json seats = json::array();
+	for (const auto &s : CurrentApproverSeats()) seats.push_back({{"company", s.company}, {"client_id", s.client_id}, {"key_fp", s.key_fp}});
+	json events = json::array();
+	for (const auto &e : _approver_events) {
+		events.push_back({{"tick", e.tick}, {"change", e.change}, {"company", e.seat.company}, {"client_id", e.seat.client_id}, {"key_fp", e.seat.key_fp}});
+	}
+	env["data"] = json{{"approvals", std::move(arr)}, {"capacity", MAX_APPROVALS}, {"rules", std::move(rules)},
+		{"approver_companies", std::move(seats)}, {"approver_events", std::move(events)},
+		{"deadline", {{"ticks", _deadline_policy.ticks}, {"days", _deadline_policy.ticks / detail::DEADLINE_DAY_TICKS},
+			{"verdict", detail::DeadlineVerdictName(_deadline_policy.verdict)}}}};
+	return env;
+}
+
+bool ExecuteAction(std::string_view type, const json &args, ProvenanceRecord &pr); // below, with the action catalogue
+
+/**
+ * Carry out an approval the operator has given: the one execution path, whichever channel
+ * approved it (the console, the panel, a client's chat; ADR 0038). Main thread. The approval is
+ * consumed (a replay needs a fresh one) and its decision recorded; the command runs through the
+ * normal command path, its verdict taken when it has run.
+ * @param via the channel that gave it, recorded with its decision (approved_via).
+ * @return the answer: {status executed|rejected, approval_id, decision_id, command_result, verdict[, error]}.
+ */
+json ExecuteApproval(PendingApproval &a, std::string_view via)
+{
+	uint64_t now = (uint64_t)TimerGameTick::counter;
+	a.state = ApprovalState::Consumed;
+	if (_provenance.size() >= MAX_PROVENANCE) _provenance.erase(_provenance.begin());
+	ProvenanceRecord &pr = _provenance.emplace_back();
+	pr.decision_id = _next_decision_id++;
+	pr.approval_id = a.id;
+	pr.approved_via = std::string(via);
+	pr.action_type = a.tool;
+	pr.arg_digest = a.arg_digest;
+	pr.command_result = "queued";
+	pr.verdict = "PENDING_OBSERVATION";
+	pr.requested_tick = now;
+	uint64_t decision_id = pr.decision_id;
+	bool queued = ExecuteAction(a.tool, json::parse(a.canonical_args), pr);
+	const ProvenanceRecord *rec = FindDecision(decision_id);
+	json out = {{"status", queued ? "executed" : "rejected"}, {"approval_id", a.id}, {"decision_id", decision_id},
+		{"command_result", rec->command_result}, {"verdict", rec->verdict},
+		{"note", "the verdict is taken when the command has run; read it with openttd.decision.get"}};
+	if (!rec->error.empty()) out["error"] = rec->error;
+	return out;
+}
+
+/* ---- the owner's standing rules (ADR 0041) ------------------------------------------------ *
+ * "always allow <tool-glob> [<json matcher>]" and "always deny ...", made only by the owner: at the
+ * game's console, by the owner's own click in the control window, or through the panel's
+ * owner-authenticated routes (created_via "panel", which never decides an owner-only tool). None
+ * exists until the owner makes one; each lives as long as this process, or in the rules file with
+ * --persist. Every approval is checked as it is created, and every waiting one when a rule is
+ * added; what a rule decides is recorded like a manual decision, naming the rule (approved_via of
+ * its decision, settled_by of a denied approval). The matching itself is the pure Rules::Decide. */
+/**
+ * Let the standing rules decide approval \p a, if one applies and may: a deny rule withdraws it, an
+ * allow rule approves it and carries it out through the one execution path. Expired approvals are
+ * only ever denied by a rule, never approved.
+ * @return The answer for the requester when a rule decided it; nullopt when it still waits.
+ */
+std::optional<json> ApplyRules(PendingApproval &a)
+{
+	if (_rules.empty() || a.state != ApprovalState::Pending) return std::nullopt;
+	json args = json::parse(a.canonical_args, nullptr, false);
+	Rules::Verdict v = RuleVerdict(a, args);
+	if (v.decides == nullptr) return std::nullopt;
+	/* The verdict points into _rules, which this function may count a hit in. */
+	Rules::Rule &rule = *std::ranges::find_if(_rules, [&v](const Rules::Rule &r) { return &r == v.decides; });
+	const bool expired = (uint64_t)TimerGameTick::counter > a.expiry_tick;
+	const uint64_t rule_id = rule.id;
+	/* Recorded with the rule and the channel it was made through. */
+	const std::string via = fmt::format("{} (made via {})", Rules::Describe(rule), rule.created_via);
+	if (rule.effect == Rules::Effect::Deny) {
+		rule.hits++;
+		a.state = ApprovalState::Denied;
+		a.settled_by = via;
+		Debug(Facility::Net, Severity::Error, "[prismatic-mcp] approval #{} ({}) denied by {}", a.id, a.tool, via);
+		return json{{"status", "denied"}, {"approval_id", a.id}, {"rule", rule_id},
+			{"message", fmt::format("denied by the owner's standing {}; nothing was enacted", via)}};
+	}
+	if (expired) return std::nullopt;
+	/* An unattended rule (the auto channel's, the rules file's) holds where #264's deadline would. */
+	if (!UnattendedHold(a, rule.created_via).empty()) return std::nullopt;
+	rule.hits++;
+	a.state = ApprovalState::Approved;
+	Debug(Facility::Net, Severity::Error, "[prismatic-mcp] approval #{} ({}) approved by {}", a.id, a.tool, via);
+	json out = ExecuteApproval(a, via);
+	out["rule"] = rule_id;
+	return out;
+}
+
+/** The current wall-clock time, ISO 8601 UTC, for a rule's created_at. */
+std::string NowUtc()
+{
+	std::time_t t = std::time(nullptr);
+	std::tm tm{};
+#if defined(_WIN32)
+	gmtime_s(&tm, &t);
+#else
+	gmtime_r(&t, &tm);
+#endif
+	return fmt::format("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
 }
 
 /** The command a "command.<Name>" action type names, if any. */
@@ -1020,25 +1250,10 @@ json HandleToolsCall(const json &id, const json &params)
 		detail::SubmitDecision decision = detail::ClassifySubmit(views, type, canonical, now, matched);
 
 		if (decision == detail::SubmitDecision::Execute) {
-			PendingApproval &a = _approvals[matched];
-			a.state = ApprovalState::Consumed;   // one-time: replay needs a fresh approval
-			if (_provenance.size() >= MAX_PROVENANCE) _provenance.erase(_provenance.begin());
-			ProvenanceRecord &pr = _provenance.emplace_back();
-			pr.decision_id = _next_decision_id++;
-			pr.approval_id = a.id;
-			pr.action_type = type;
-			pr.arg_digest = digest;
-			pr.command_result = "queued";
-			pr.verdict = "PENDING_OBSERVATION";
-			pr.requested_tick = now;
-			uint64_t decision_id = pr.decision_id;
-			bool queued = ExecuteAction(type, aargs, pr);
-			const ProvenanceRecord *rec = FindDecision(decision_id);
-			json out = {{"status", queued ? "executed" : "rejected"}, {"approval_id", a.id}, {"decision_id", decision_id},
-				{"command_result", rec->command_result}, {"verdict", rec->verdict},
-				{"note", "the verdict is taken when the command has run; read it with openttd.decision.get"}};
-			if (!rec->error.empty()) out["error"] = rec->error;
-			return RpcResult(id, json{{"content", json::array({{{"type", "text"}, {"text", out.dump()}}})}, {"isError", !queued}});
+			/* An approval now executes when it is given (ApproveById), so one is approved and unspent
+			 * only for the instant between; the one execution path serves this case too. */
+			json out = ExecuteApproval(_approvals[matched], "resubmit");
+			return RpcResult(id, json{{"content", json::array({{{"type", "text"}, {"text", out.dump()}}})}, {"isError", out["status"] != "executed"}});
 		}
 
 		if (decision == detail::SubmitDecision::ReusePending) {
@@ -1048,21 +1263,52 @@ json HandleToolsCall(const json &id, const json &params)
 			return RpcResult(id, json{{"content", json::array({{{"type", "text"}, {"text", out.dump()}}})}});
 		}
 
-		if (_approvals.size() >= MAX_APPROVALS) _approvals.erase(_approvals.begin());
+		/* A newer change of an AI setting of the same company withdraws the older pending one, before
+		 * the queue is measured: approving the older afterwards would undo the newer for that setting
+		 * (detail::Supersedes). */
+		uint64_t new_id = _next_approval_id;
+		for (auto &old : _approvals) {
+			if (old.state != ApprovalState::Pending || !detail::Supersedes(type, aargs, old.tool, json::parse(old.canonical_args, nullptr, false))) continue;
+			old.state = ApprovalState::Denied;
+			old.superseded_by = new_id;
+			Debug(Facility::Net, Severity::Error, "[prismatic-mcp] approval #{} superseded by #{} ({})", old.id, new_id, type);
+		}
 		PendingApproval pa;
 		pa.id = _next_approval_id++;
 		pa.tool = type;
 		pa.arg_digest = digest;
 		pa.canonical_args = canonical;
 		pa.args_summary = aargs.dump();
+		pa.mcp_tool = std::string(name);
+		pa.mcp_args = args.dump();
 		pa.created_tick = now;
+		/* The deadline's approve stands in only for an approver who played this company when it was asked. */
+		pa.approver_at_creation = detail::ApproverPlays(CurrentApproverSeats(), CompanyOf(pa));
 		/* An action that names its own stale date (ai.set_settings' expires_tick, bound with the args)
 		 * expires then, if that is sooner than the TTL; its execution re-checks the date as well. */
 		pa.expiry_tick = detail::ApprovalExpiry(now, APPROVAL_TTL_TICKS, detail::BoundExpiresTick(type, aargs));
 		pa.state = ApprovalState::Pending;
+		/* A full queue drops what is decided or expired, never a pending approval: a new request that
+		 * still does not fit is refused, with the reason, rather than silently pushing out one the
+		 * operator has not answered (ADR 0038). One a standing rule decides at once (ADR 0041) waits
+		 * for nobody, so it is decided even when the queue is full. */
+		const bool ruled = RuleDecidesNow(pa, RuleVerdict(pa, aargs), now);
+		if (_approvals.size() >= MAX_APPROVALS) {
+			std::erase_if(_approvals, [now](const PendingApproval &a) { return a.state != ApprovalState::Pending || now > a.expiry_tick; });
+		}
+		if (_approvals.size() >= MAX_APPROVALS && !ruled) {
+			_next_approval_id--; // not queued: the id is free again
+			Debug(Facility::Net, Severity::Error, "[prismatic-mcp] approval queue full ({} pending): {} refused", _approvals.size(), type);
+			json out = {{"status", "refused"}, {"error", fmt::format("the approval queue is full: {} decisions wait for the operator; approve or deny some first (prismatic_mcp approvals)", _approvals.size())}};
+			return RpcResult(id, json{{"content", json::array({{{"type", "text"}, {"text", out.dump()}}})}, {"isError", true}});
+		}
 		_approvals.push_back(pa);
 		Debug(Facility::Net, Severity::Error, "[prismatic-mcp] pending approval #{} for {} args={} (approve in console: prismatic_mcp approve {})",
 			pa.id, type, pa.args_summary, pa.id);
+		/* The owner's standing rules decide it at once when one applies (ADR 0041). */
+		if (auto decided = ApplyRules(_approvals.back()); decided.has_value()) {
+			return RpcResult(id, json{{"content", json::array({{{"type", "text"}, {"text", decided->dump()}}})}, {"isError", (*decided)["status"] != "executed"}});
+		}
 		json out = {{"status", "pending_approval"}, {"approval_id", pa.id}, {"argument_digest", digest},
 			{"expires_at_tick", pa.expiry_tick},
 			{"message", "Approval required in OpenTTD: prismatic_mcp approve " + fmt::format("{}", pa.id)}};
@@ -1140,6 +1386,13 @@ json ResourcesList()
 	return json{{"resources", arr}};
 }
 
+/** What this server can do: what it registers (tools/list, resources/list) and whether this
+ * process is armed for interface input. */
+detail::Capabilities ServerCapabilities()
+{
+	return detail::CapabilitiesOf(ToolsList()["tools"], ResourcesList()["resources"].size(), UI::InputArmed());
+}
+
 /** Dispatch a single JSON-RPC request object. Returns std::nullopt for notifications. */
 std::optional<json> DispatchOne(const json &req)
 {
@@ -1161,8 +1414,9 @@ std::optional<json> DispatchOne(const json &req)
 			 "Every game command whose parameters convert from JSON is a tool openttd.cmd.<name> (catalogue: "
 			 "openttd://commands), plus openttd.game.set_pause. Each mutation is validated by a side-effect-free "
 			 "test run (openttd.decision.validate), then requires operator approval ('prismatic_mcp approve <id>' "
-			 "in the OpenTTD console) before a resubmitted, argument-identical call posts it through the normal "
-			 "command path. The verdict is taken after the command has run: read it with openttd.decision.get."},
+			 "in the OpenTTD console, the panel's Approve, or an approver's '!approve <id>' in the game's chat), "
+			 "which posts it through the normal command path at once: do not resubmit it (a resubmit asks for a "
+			 "fresh approval). The queue is openttd://approvals. The verdict is taken after the command has run: read it with openttd.decision.get."},
 		};
 		return RpcResult(id, result);
 	}
@@ -1378,6 +1632,17 @@ void Init()
 {
 	/* Nothing heavy at startup; the listener is created only on explicit Start(). */
 	_mcp.running = false;
+	/* The approval deadline the operator chose when starting this process (mcp-e2e
+	 * --approval-deadline, research/mechanisms/approval-gate.md "The deadline"): a dedicated server
+	 * has no console of its own to type it at, and the panel refuses an 'approve' line. */
+	if (const char *env = std::getenv("PRISMATIC_MCP_APPROVAL_DEADLINE"); env != nullptr && *env != '\0') {
+		if (auto policy = detail::ParseDeadlinePolicyText(env); policy.has_value()) {
+			_deadline_policy = *policy;
+			Debug(Facility::Net, Severity::Error, "[prismatic-mcp] {} (PRISMATIC_MCP_APPROVAL_DEADLINE)", DescribeApprovalDeadline());
+		} else {
+			Debug(Facility::Net, Severity::Error, "[prismatic-mcp] PRISMATIC_MCP_APPROVAL_DEADLINE='{}' is not <game days 0-3650>[:keep|approve]; the default stays: {}", env, DescribeApprovalDeadline());
+		}
+	}
 }
 
 /**
@@ -1432,6 +1697,8 @@ bool Start(uint16_t port, std::string &error)
 	_mcp.requests_total = 0;
 	_mcp.requests_denied = 0;
 	Debug(Facility::Net, Severity::Error, "[prismatic-mcp] RESEARCH-ONLY MCP server listening on {} (loopback only)", GetEndpoint());
+	/* The owner's persisted standing rules, each said aloud (ADR 0041). */
+	LoadApprovalRules();
 	Registry::Announce(GetEndpoint(), _mcp.port); // discoverable by any reader of the instance registry
 	return true;
 }
@@ -1449,6 +1716,13 @@ static void ClearApprovals(detail::ResetReason reason)
 	if (effect.clear_approvals && !_approvals.empty()) {
 		Debug(Facility::Net, Severity::Error, "[prismatic-mcp] {} approval(s) cleared: {}", _approvals.size(), why);
 		_approvals.clear();
+	}
+	/* A standing rule may name a company or a tile of this world: when the world is gone, only the
+	 * owner's persisted rules (--persist) stay (ADR 0041). */
+	if (effect.invalidate_awaiting) {
+		size_t before = _rules.size();
+		std::erase_if(_rules, [](const Rules::Rule &r) { return !r.persisted; });
+		if (_rules.size() != before) Debug(Facility::Net, Severity::Error, "[prismatic-mcp] {} standing rule(s) of this game ended: {}", before - _rules.size(), why);
 	}
 	/* Commands already posted still run in the same world after a stop or a token rotation, and
 	 * their results still arrive. Only when the world itself is gone will they never come: the
@@ -1498,6 +1772,9 @@ void OnGameModeChanged()
 /** The tick the last poll saw; a smaller one means another world (detail::WorldChanged). */
 static uint64_t _last_poll_tick = 0;
 
+static void SettleDueApprovals(); // below, with the approvers
+static void RecordApproverSeatChanges(); // below, with the approvers
+
 void Poll()
 {
 	if (!_mcp.running || _mcp.listeners.empty()) return;
@@ -1542,6 +1819,11 @@ void Poll()
 
 	/* Service existing connections. */
 	for (auto &c : _mcp.conns) ServiceConnection(c);
+
+	/* Who could approve from where, recorded as it changes; then an approval nobody answered is
+	 * settled at its deadline, so no requester waits forever. */
+	RecordApproverSeatChanges();
+	SettleDueApprovals();
 
 	/* Reap closed connections. */
 	_mcp.conns.erase(
@@ -1603,28 +1885,287 @@ std::string ListApprovals()
 			a.state == ApprovalState::Approved ? "APPROVED" :
 			a.state == ApprovalState::Denied ? "DENIED" : "CONSUMED";
 		bool expired = now > a.expiry_tick && a.state == ApprovalState::Pending;
-		s += fmt::format("#{} {} {}tool={} args={} expires_tick={}\n", a.id, st, expired ? "(EXPIRED) " : "",
-			a.tool, a.args_summary, a.expiry_tick);
+		auto due = detail::DeadlineTick(a.created_tick, _deadline_policy.ticks);
+		s += fmt::format("#{} {} {}tool={} args={} expires_tick={}{}{}\n", a.id, st, expired ? "(EXPIRED) " : "",
+			a.tool, a.args_summary, a.expiry_tick,
+			a.state == ApprovalState::Pending && due.has_value() ? fmt::format(" deadline_tick={} ({})", *due, detail::DeadlineVerdictName(_deadline_policy.verdict)) : "",
+			a.settled_by.empty() ? "" : " settled_by=" + a.settled_by);
 	}
 	return s;
 }
 
 /* The pending queue, read rather than parsed out of ListApprovals()' prose: the console needs
- * the ids for 'deny all' and the tool and arguments to print for an id the operator names.
- * This decides nothing and approves nothing -- every id still goes through ApproveById or
- * DenyById, one at a time, and there is no bulk approval in this build. */
+ * the ids for 'deny all' and the tool and arguments to print for an id the operator names, the
+ * control window its rows. This decides nothing: every id still goes through ApproveById or
+ * DenyById, one at a time, also in bulk (DecideAll) and when a standing rule decides it. */
 std::vector<PendingApprovalInfo> PendingApprovals()
 {
 	uint64_t now = (uint64_t)TimerGameTick::counter;
 	std::vector<PendingApprovalInfo> out;
 	for (const auto &a : _approvals) {
 		if (a.state != ApprovalState::Pending) continue;
-		out.push_back(PendingApprovalInfo{a.id, a.tool, a.canonical_args, now > a.expiry_tick});
+		PendingApprovalInfo info{a.id, a.tool, a.canonical_args, now > a.expiry_tick, a.mcp_tool};
+		Rules::Verdict v = RuleVerdict(a, json::parse(a.canonical_args, nullptr, false));
+		if (const Rules::Rule *r = v.decides != nullptr ? v.decides : v.blocked; r != nullptr) {
+			info.matched_rule = r->id;
+			info.rule_decides = v.decides == r && RuleDecidesNow(a, v, now);
+		}
+		out.push_back(std::move(info));
 	}
 	return out;
 }
 
-bool ApproveById(uint64_t id, std::string &message)
+/* ---- bulk consent and the rules' lifecycle (ADR 0041) ------------------------------------- */
+
+std::string RulesFile()
+{
+	return fmt::format("{}prismatic_mcp_approval_rules.{}.json", _personal_dir, _settings_client.network.server_port);
+}
+
+/** Write every persisted rule through a temporary file renamed over the old one, readable by its owner only. */
+static bool SaveRules()
+{
+	json list = json::array();
+	for (const auto &r : _rules) {
+		if (!r.persisted) continue;
+		json j = Rules::ToJson(r);
+		j.erase("hits");
+		j.erase("text");
+		j.erase("id");
+		j.erase("persisted");
+		list.push_back(std::move(j));
+	}
+	std::string tmp = RulesFile() + ".tmp";
+	std::error_code ec;
+	std::filesystem::remove(tmp, ec);
+	{
+#if !defined(_WIN32)
+		int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+		if (fd < 0) return false;
+		close(fd);
+#endif
+		auto f = FileHandle::Open(tmp, "w");
+		bool written = f.has_value();
+		if (written) {
+			fmt::print(*f, "{}\n", json{{"schema", "prismatic-approval-rules/v1"},
+				{"note", "RESEARCH-ONLY (ADR 0041): the owner's standing approval rules, made with --persist; prismatic_mcp rules lists them"},
+				{"rules", std::move(list)}}.dump(2));
+			written = fflush(*f) == 0;
+		}
+		if (!written) {
+			f.reset();
+			std::filesystem::remove(tmp, ec);
+			return false;
+		}
+	}
+	std::filesystem::rename(tmp, RulesFile(), ec);
+	if (ec) std::filesystem::remove(tmp, ec);
+	return !ec;
+}
+
+static std::string _rules_loaded_from; ///< the rules file read already; another port's file is read afresh
+
+std::vector<std::string> LoadApprovalRules()
+{
+	std::vector<std::string> said;
+	if (_rules_loaded_from == RulesFile()) return said;
+	_rules_loaded_from = RulesFile();
+	auto say = [&said]() {
+		for (const auto &line : said) {
+			Debug(Facility::Net, Severity::Error, "[prismatic-mcp] {}", line);
+			IConsolePrint(CC_WARNING, "[prismatic-mcp] {}", line);
+		}
+		return said;
+	};
+#if !defined(_WIN32)
+	/* Only the owner's own file, readable by nobody else, is the owner's standing consent. */
+	struct stat st{};
+	if (stat(RulesFile().c_str(), &st) != 0) return said;
+	if (st.st_uid != getuid() || (st.st_mode & 077) != 0) {
+		said.push_back(fmt::format("rules file {} refused: it must belong to this user and be readable by nobody else (mode 0600); no rule loaded from it", RulesFile()));
+		return say();
+	}
+#endif
+	auto f = FileHandle::Open(RulesFile(), "r");
+	if (!f.has_value()) return said;
+	std::string text;
+	char buf[4096];
+	for (size_t n; (n = fread(buf, 1, sizeof(buf), *f)) > 0;) text.append(buf, n);
+	json doc = json::parse(text, nullptr, false);
+	const json list = doc.is_object() && doc.contains("rules") && doc["rules"].is_array() ? doc["rules"] : json::array();
+	for (const json &j : list) {
+		auto r = Rules::FromJson(j);
+		if (!r.has_value()) {
+			said.push_back(fmt::format("rules file {}: skipped an entry that is not a rule: {}", RulesFile(), j.dump()));
+			continue;
+		}
+		r->id = _next_rule_id++;
+		const std::string made_via = r->created_via;
+		/* A rule read from a file is the file's: it never decides an owner-only tool (Rules::OwnersOwnChannel). */
+		r->created_via = "file";
+		_rules.push_back(*r);
+		said.push_back(fmt::format("standing approval {} loaded from {} (made via {} at {})", Rules::Describe(*r), RulesFile(), made_via, r->created_at));
+		/* Anyone running as this user can write the file: its allow rules are held like the auto channel's. */
+		if (r->effect == Rules::Effect::Allow) said.push_back(Rules::FileRuleNote(r->id));
+	}
+	if (doc.is_discarded()) said.push_back(fmt::format("rules file {} is not JSON; no rule loaded from it", RulesFile()));
+	return say();
+}
+
+std::vector<Rules::Rule> ApprovalRules() { return _rules; }
+
+/** The record of one approval acted on: its id, what happened, its tool and its arguments. */
+static std::string OutcomeLine(const PendingApproval &a, std::string_view what)
+{
+	return fmt::format("#{}: {} -- tool={} args={}", a.id, what, a.mcp_tool.empty() ? a.tool : a.mcp_tool, a.canonical_args);
+}
+
+BulkOutcome AddApprovalRule(Rules::Effect effect, const Rules::Spec &spec)
+{
+	BulkOutcome out;
+	if (!spec.error.empty()) { out.ok = false; out.lines.push_back(spec.error); return out; }
+	if (auto err = Rules::MatcherError(spec.match); err.has_value()) { out.ok = false; out.lines.push_back(*err); return out; }
+	if (auto err = Rules::BroadAllowRefusal(effect, spec); err.has_value()) { out.ok = false; out.lines.push_back(*err); return out; }
+	Rules::Rule r;
+	r.id = _next_rule_id++;
+	r.effect = effect;
+	r.tool = spec.tool.empty() ? "*" : spec.tool;
+	r.match = spec.match;
+	r.created_via = spec.via.empty() ? "console" : spec.via;
+	r.created_at = NowUtc();
+	r.created_tick = (uint64_t)TimerGameTick::counter;
+	r.persisted = spec.persist;
+	_rules.push_back(r);
+	if (r.persisted && !SaveRules()) {
+		_rules.back().persisted = false;
+		out.lines.push_back(fmt::format("could not write {}: the rule holds for this process only", RulesFile()));
+	}
+	out.rule_id = r.id;
+	out.lines.insert(out.lines.begin(), fmt::format("added {} (via {}{})", Rules::Describe(r), r.created_via, _rules.back().persisted ? ", persisted in " + RulesFile() : ""));
+	Debug(Facility::Net, Severity::Error, "[prismatic-mcp] {}", out.lines.front());
+	/* Every approval already waiting, at once. */
+	for (auto &a : _approvals) {
+		if (a.state != ApprovalState::Pending) continue;
+		Rules::Verdict v = RuleVerdict(a, json::parse(a.canonical_args, nullptr, false));
+		if (v.decides == nullptr || v.decides->id != r.id) {
+			if (v.blocked != nullptr && v.blocked->id == r.id) {
+				out.skipped++;
+				out.skipped_ids.push_back({a.id, "an owner-only tool: decided only at the game's console or by the owner's click in the game"});
+				out.lines.push_back(OutcomeLine(a, "skipped: " + out.skipped_ids.back().error));
+			}
+			continue;
+		}
+		const std::string hold = r.effect == Rules::Effect::Allow ? UnattendedHold(a, r.created_via) : std::string{};
+		auto ruled = hold.empty() ? ApplyRules(a) : std::nullopt;
+		if (!ruled.has_value()) {
+			out.skipped++;
+			out.skipped_ids.push_back({a.id, hold.empty() ? std::string{"expired"} : hold});
+			out.lines.push_back(OutcomeLine(a, "skipped: " + out.skipped_ids.back().error));
+			continue;
+		}
+		const std::string status = (*ruled)["status"].get<std::string>();
+		if (status == "rejected") {
+			out.refused++;
+			out.rejected_ids.push_back({a.id, ruled->value("error", std::string{"the command was refused"})});
+		} else {
+			out.decided++;
+			out.decided_ids.push_back(a.id);
+		}
+		out.lines.push_back(OutcomeLine(a, status + (ruled->contains("error") ? " -- " + (*ruled)["error"].get<std::string>() : "")));
+	}
+	return out;
+}
+
+bool RemoveApprovalRule(uint64_t id, std::string &message)
+{
+	auto it = std::ranges::find_if(_rules, [id](const Rules::Rule &r) { return r.id == id; });
+	if (it == _rules.end()) { message = fmt::format("no rule #{} ('prismatic_mcp rules' lists them)", id); return false; }
+	Rules::Rule removed = *it;
+	_rules.erase(it);
+	message = fmt::format("removed {} after {} decision(s)", Rules::Describe(removed), removed.hits);
+	if (removed.persisted && !SaveRules()) message += fmt::format("; could not rewrite {}, so it loads again at the next start", RulesFile());
+	Debug(Facility::Net, Severity::Error, "[prismatic-mcp] {}", message);
+	return true;
+}
+
+void Tally(BulkOutcome &out, uint64_t id, bool was_pending, bool ok, const std::string &msg)
+{
+	if (ok) {
+		out.decided++;
+		out.decided_ids.push_back(id);
+		return;
+	}
+	out.refused++;
+	(was_pending && HasRun(id) ? out.rejected_ids : out.refused_ids).push_back({id, msg});
+}
+
+std::string UnattendedHoldOf(uint64_t id, std::string_view via)
+{
+	const PendingApproval *a = FindApproval(id);
+	return a == nullptr || a->state != ApprovalState::Pending ? std::string{} : UnattendedHold(*a, via);
+}
+
+bool HasRun(uint64_t id)
+{
+	const PendingApproval *a = FindApproval(id);
+	return a != nullptr && (a->state == ApprovalState::Consumed || a->state == ApprovalState::Approved);
+}
+
+std::string ResultLine(std::string_view nonce, const BulkOutcome &out, std::string_view error)
+{
+	auto errors = [](const std::vector<IdError> &list) {
+		json arr = json::array();
+		for (const IdError &e : list) arr.push_back({{"id", e.id}, {"error", e.error}});
+		return arr;
+	};
+	json j = {{"nonce", nonce}, {"ok", out.ok && error.empty()}, {"decided", out.decided_ids}, {"refused", errors(out.refused_ids)},
+		{"rejected", errors(out.rejected_ids)}, {"skipped", errors(out.skipped_ids)}, {"rule_id", out.rule_id}, {"error", error}};
+	return "[approval-core] " + j.dump();
+}
+
+BulkOutcome DecideAll(bool approve, const Rules::Spec &spec)
+{
+	BulkOutcome out;
+	if (!spec.error.empty()) { out.ok = false; out.lines.push_back(spec.error); return out; }
+	const uint64_t now = (uint64_t)TimerGameTick::counter;
+	const std::string via = fmt::format("{} ({} all {}{})", spec.via.empty() ? "console" : spec.via, approve ? "approve" : "deny",
+		spec.tool, spec.match.is_null() ? "" : " " + spec.match.dump());
+	Rules::Rule filter;
+	filter.tool = spec.tool;
+	filter.match = spec.match;
+	std::vector<uint64_t> ids;
+	for (const auto &a : _approvals) {
+		if (a.state != ApprovalState::Pending) continue;
+		if (!Rules::Applies(filter, Rules::Subject{a.mcp_tool, a.tool, json::parse(a.canonical_args, nullptr, false)})) continue;
+		ids.push_back(a.id);
+	}
+	for (uint64_t id : ids) {
+		PendingApproval *a = FindApproval(id);
+		if (a == nullptr || a->state != ApprovalState::Pending) continue; // decided by an earlier one of these (a superseding plan)
+		if (approve && now > a->expiry_tick) { out.skipped++; out.skipped_ids.push_back({id, "expired"}); out.lines.push_back(OutcomeLine(*a, "skipped: expired")); continue; }
+		if (approve && !Rules::MayDecide(Rules::Effect::Allow, spec.via, a->tool)) {
+			out.skipped++;
+			out.skipped_ids.push_back({id, "an owner-only tool: decided only at the game's console or by the owner's click in the game"});
+			out.lines.push_back(OutcomeLine(*a, "skipped: " + out.skipped_ids.back().error));
+			continue;
+		}
+		if (approve) {
+			if (std::string hold = UnattendedHold(*a, spec.via); !hold.empty()) {
+				out.skipped++;
+				out.skipped_ids.push_back({id, hold});
+				out.lines.push_back(OutcomeLine(*a, "skipped: " + hold));
+				continue;
+			}
+		}
+		std::string msg;
+		bool ok = approve ? ApproveById(id, msg, via) : DenyById(id, msg, via);
+		Tally(out, id, true, ok, msg);
+		if (PendingApproval *now_a = FindApproval(id)) out.lines.push_back(OutcomeLine(*now_a, msg));
+	}
+	return out;
+}
+
+bool ApproveById(uint64_t id, std::string &message, std::string_view via)
 {
 	PendingApproval *a = FindApproval(id);
 	if (a == nullptr) { message = fmt::format("no approval #{}", id); return false; }
@@ -1632,16 +2173,317 @@ bool ApproveById(uint64_t id, std::string &message)
 	if (a->state != ApprovalState::Pending) { message = fmt::format("approval #{} is not pending", id); return false; }
 	if (now > a->expiry_tick) { message = fmt::format("approval #{} expired", id); return false; }
 	a->state = ApprovalState::Approved;
-	message = fmt::format("approved #{} ({}) -- resubmit the tool call to execute", id, a->tool);
-	Debug(Facility::Net, Severity::Error, "[prismatic-mcp] operator approved #{} ({})", id, a->tool);
+	Debug(Facility::Net, Severity::Error, "[prismatic-mcp] approved #{} ({}) via {}", id, a->tool, via);
+	/* Approving carries it out, here and now: no channel has to resubmit the call (ADR 0038). */
+	json out = ExecuteApproval(*a, via);
+	bool executed = out["status"] == "executed";
+	message = fmt::format("approved #{} ({}): {} {}{}", id, a->tool, out["status"].get<std::string>(),
+		out["command_result"].get<std::string>(), out.contains("error") ? " -- " + out["error"].get<std::string>() : "");
+	return executed;
+}
+
+bool HoldsPending(uint64_t id)
+{
+	const PendingApproval *a = FindApproval(id);
+	return a != nullptr && a->state == ApprovalState::Pending;
+}
+
+/* ---- approvers: who may approve from inside the game (ADR 0038) --------------------------- *
+ * Declared: the keys the server's operator registered ('prismatic_mcp approvers add <client id>'),
+ * kept one per line in the personal directory so they survive a restart. Only these approve: a
+ * company's allow list admits whoever plays it (an agent's armed client included), so it is never
+ * an approver (the owner's decision, 2026-11-22). */
+static std::vector<std::string> _approver_keys;
+static std::string _approvers_loaded_from; ///< the file the list was read from; another port's file is read afresh
+
+/** One file per server port: every instance on this machine keeps its own approvers. */
+static std::string ApproversFile() { return fmt::format("{}prismatic_mcp_approvers.{}.txt", _personal_dir, _settings_client.network.server_port); }
+
+static void LoadApprovers()
+{
+	if (_approvers_loaded_from == ApproversFile()) return;
+	_approvers_loaded_from = ApproversFile();
+	_approver_keys.clear();
+	auto f = FileHandle::Open(ApproversFile(), "r");
+	if (!f.has_value()) return;
+	char buf[512];
+	while (fgets(buf, sizeof(buf), *f) != nullptr) {
+		std::string line = buf;
+		while (!line.empty() && (line.back() == '\n' || line.back() == '\r' || line.back() == ' ')) line.pop_back();
+		if (!line.empty() && line[0] != '#') _approver_keys.push_back(line);
+	}
+}
+
+/** Write the list through a temporary file renamed over the old one, readable by its owner only. */
+static bool SaveApprovers()
+{
+	std::string tmp = ApproversFile() + ".tmp";
+	std::error_code ec;
+	std::filesystem::remove(tmp, ec);
+	{
+#if !defined(_WIN32)
+		/* Created readable by its owner only, before anything is written into it. */
+		int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+		if (fd < 0) return false;
+		close(fd);
+#endif
+		auto f = FileHandle::Open(tmp, "w");
+		if (!f.has_value()) return false;
+		fmt::print(*f, "# Prismatic MCP approvers (RESEARCH-ONLY, ADR 0038): one client public key per line.\n");
+		for (const auto &k : _approver_keys) fmt::print(*f, "{}\n", k);
+		if (fflush(*f) != 0) return false;
+	}
+	std::filesystem::rename(tmp, ApproversFile(), ec);
+	return !ec;
+}
+
+std::vector<std::string> Approvers() { LoadApprovers(); return _approver_keys; }
+
+bool AddApprover(std::string_view key)
+{
+	LoadApprovers();
+	if (key.empty() || std::find(_approver_keys.begin(), _approver_keys.end(), key) != _approver_keys.end()) return false;
+	_approver_keys.emplace_back(key);
+	if (SaveApprovers()) return true;
+	_approver_keys.pop_back();
+	return false;
+}
+
+std::string RemoveApprover(std::string_view key_or_prefix)
+{
+	LoadApprovers();
+	if (key_or_prefix.size() < 8) return {};
+	auto match = [&](const std::string &k) { return k.starts_with(key_or_prefix); };
+	if (std::count_if(_approver_keys.begin(), _approver_keys.end(), match) != 1) return {};
+	auto it = std::find_if(_approver_keys.begin(), _approver_keys.end(), match);
+	std::string removed = *it;
+	size_t at = static_cast<size_t>(it - _approver_keys.begin());
+	_approver_keys.erase(it);
+	if (SaveApprovers()) return removed;
+	_approver_keys.insert(_approver_keys.begin() + at, removed); // not saved: still an approver
+	return {};
+}
+
+/** Whether a chat line may decide this approval's action at all: one company's own AI or a command
+ * that is neither a server nor an offline command; anything wider stays with the server's operator. */
+static bool ChatDecidable(const PendingApproval &a)
+{
+	json d = json::object();
+	if (a.tool.starts_with("command.")) {
+		if (auto cmd = cmds::Find(std::string_view(a.tool).substr(8)); cmd.has_value()) d = cmds::Describe(*cmd);
+	}
+	return detail::ChatScoped(a.tool, d.value("flags", json::array()), d.value("category", ""));
+}
+
+/** The clients connected to this server as the approver seats see them; none when this process serves no game. */
+static std::vector<detail::ClientSeat> ConnectedClientSeats()
+{
+	std::vector<detail::ClientSeat> clients;
+	if (!_network_server) return clients;
+	for (const NetworkClientInfo *ci : NetworkClientInfo::Iterate()) {
+		int company = Company::IsValidID(ci->client_playas) ? ci->client_playas.base() : -1;
+		clients.push_back({static_cast<uint32_t>(to_underlying(ci->client_id)), company, ci->public_key});
+	}
+	return clients;
+}
+
+static std::vector<detail::ApproverSeat> CurrentApproverSeats()
+{
+	LoadApprovers();
+	return detail::ApproverSeats(ConnectedClientSeats(), _approver_keys);
+}
+
+/**
+ * Record every change of the approver seats since the last poll in openttd://approvals and the log:
+ * an approver who joined or left a company, and a registered key a second client connected with
+ * (which then approves from neither). The audit trail of who could approve from where, and when.
+ */
+static void RecordApproverSeatChanges()
+{
+	static std::vector<detail::ApproverSeat> last;
+	static std::vector<std::string> last_shared;
+	if (!_network_server) return;
+	LoadApprovers();
+	std::vector<detail::ClientSeat> clients = ConnectedClientSeats();
+	std::vector<detail::ApproverSeat> seats = detail::ApproverSeats(clients, _approver_keys);
+	std::vector<std::string> shared;
+	for (const auto &k : _approver_keys) {
+		if (detail::ClientsWithKey(clients, k) > 1) shared.push_back(detail::KeyFingerprint(k));
+	}
+	if (seats == last && shared == last_shared) return;
+	const uint64_t now = (uint64_t)TimerGameTick::counter;
+	auto record = [now](std::string_view change, const detail::ApproverSeat &seat) {
+		if (_approver_events.size() >= MAX_APPROVER_EVENTS) _approver_events.erase(_approver_events.begin());
+		_approver_events.push_back({now, std::string(change), seat});
+		Debug(Facility::Net, Severity::Error, "[prismatic-mcp] approver {}: key {} client {} company {}", change, seat.key_fp, seat.client_id, seat.company);
+	};
+	for (const auto &s : seats) {
+		if (std::find(last.begin(), last.end(), s) == last.end()) record("joined", s);
+	}
+	for (const auto &s : last) {
+		if (std::find(seats.begin(), seats.end(), s) == seats.end()) record("left", s);
+	}
+	for (const auto &fp : shared) {
+		if (std::find(last_shared.begin(), last_shared.end(), fp) == last_shared.end()) record("shared", detail::ApproverSeat{-1, 0, fp});
+	}
+	last = std::move(seats);
+	last_shared = std::move(shared);
+}
+
+/** The company an approval acts on, from the arguments it binds to; -1 when it names none. */
+static int CompanyOf(const PendingApproval &a)
+{
+	json args = json::parse(a.canonical_args, nullptr, false);
+	if (!args.is_object() || !args.contains("company") || !args["company"].is_number_integer()) return -1;
+	int64_t c = args["company"].get<int64_t>();
+	return c >= 0 && c < MAX_COMPANIES ? static_cast<int>(c) : -1;
+}
+
+bool ChatApproval(uint32_t client_id, int company, std::string_view key, bool injecting, std::string_view line, std::vector<std::string> &replies)
+{
+	detail::ChatRequest req = detail::ParseChatApproval(line);
+	if (req.verb == detail::ChatRequest::Verb::None) return false;
+	const size_t max = NETWORK_CHAT_LENGTH - 1;
+	if (req.verb == detail::ChatRequest::Verb::Bad) { replies.push_back(detail::CapLine(req.error, max)); return true; }
+	bool valid_company = company >= 0 && company < MAX_COMPANIES && Company::IsValidID(CompanyID(company));
+	uint64_t now = (uint64_t)TimerGameTick::counter;
+	if (req.verb == detail::ChatRequest::Verb::List) {
+		/* Machine-readable, one approval per line, so a client can show the server's queue: each line
+		 * starts "[approvals] " with a JSON object, the last one is the count and page. */
+		constexpr size_t PAGE = 10;
+		std::vector<const PendingApproval *> mine;
+		for (const auto &a : _approvals) {
+			if (a.state == ApprovalState::Pending && now <= a.expiry_tick && valid_company && CompanyOf(a) == company) mine.push_back(&a);
+		}
+		size_t pages = std::max<size_t>(1, (mine.size() + PAGE - 1) / PAGE);
+		size_t from = static_cast<size_t>(req.page - 1) * PAGE;
+		for (size_t i = from; i < std::min(mine.size(), from + PAGE); i++) {
+			const PendingApproval &a = *mine[i];
+			/* A line is whole JSON or it says the arguments did not fit; a cut line would not parse. */
+			json row = {{"id", a.id}, {"tool", a.tool}, {"args", a.args_summary}, {"state", "pending"},
+				{"expires_tick", a.expiry_tick}, {"chat_decidable", ChatDecidable(a)}};
+			std::string line = "[approvals] " + row.dump();
+			for (size_t keep = a.args_summary.size(); line.size() > max && keep > 0; ) {
+				keep = keep > 64 ? keep / 2 : 0;
+				row["args"] = detail::CapLine(a.args_summary, keep);
+				row["args_truncated"] = true;
+				line = "[approvals] " + row.dump();
+			}
+			if (line.size() > max) { row.erase("args"); row["args_truncated"] = true; line = "[approvals] " + row.dump(); }
+			replies.push_back(std::move(line));
+		}
+		replies.push_back(json({{"count", mine.size()}, {"page", req.page}, {"pages", pages}}).dump().insert(0, "[approvals] "));
+		return true;
+	}
+	PendingApproval *a = FindApproval(req.id);
+	LoadApprovers();
+	detail::ChatFacts f;
+	f.exists = a != nullptr;
+	f.pending = f.exists && a->state == ApprovalState::Pending;
+	f.expired = f.exists && now > a->expiry_tick;
+	f.chat_decidable = f.exists && ChatDecidable(*a);
+	f.valid_company = valid_company;
+	f.same_company = f.exists && valid_company && CompanyOf(*a) == company;
+	f.key_registered = !key.empty() && std::find(_approver_keys.begin(), _approver_keys.end(), key) != _approver_keys.end();
+	/* Whether the key is in a human company's allow list: said in the audit line, never enough to
+	 * approve (DecideChat counts registered keys only). */
+	if (!key.empty() && valid_company && Company::IsValidHumanID(CompanyID(company))) {
+		const Company *c = Company::Get(CompanyID(company));
+		f.key_in_allow_list = !c->allow_any && c->allow_list.Contains(key);
+	}
+	f.injecting = injecting;
+	f.key_shared = f.key_registered && detail::ClientsWithKey(ConnectedClientSeats(), key) > 1;
+	bool approving = req.verb == detail::ChatRequest::Verb::Approve;
+	detail::ChatVerdict v = detail::DecideChat(f, approving);
+	if (v != detail::ChatVerdict::Allow) {
+		Debug(Facility::Net, Severity::Error, "[prismatic-mcp] chat {} #{} from client {} refused: {}", approving ? "approve" : "deny", req.id, client_id, detail::ChatVerdictText(v));
+		replies.push_back(detail::CapLine(fmt::format("#{}: {}", req.id, detail::ChatVerdictText(v)), max));
+		return true;
+	}
+	std::string m;
+	std::string via = fmt::format("chat client {} company {} key {} ({})", client_id, company, detail::KeyFingerprint(key),
+		f.key_registered ? "registered approver" : f.key_in_allow_list ? "company allow list, deny only" : "company member, deny only");
+	if (approving) {
+		ApproveById(req.id, m, via);
+	} else if (DenyById(req.id, m)) {
+		Debug(Facility::Net, Severity::Error, "[prismatic-mcp] denied #{} via {}", req.id, via);
+	}
+	replies.push_back(detail::CapLine(m, max));
 	return true;
 }
 
-bool DenyById(uint64_t id, std::string &message)
+/**
+ * The approval deadline (detail::DeadlineDue, research/mechanisms/approval-gate.md "The deadline"):
+ * every pending approval past it is settled with the operator's standing verdict, on the main thread
+ * once a poll. Keep retires it unanswered, enacting nothing; approve executes it through the one
+ * execution path (ApproveById), and only when a chat approver could have decided it. Each settled
+ * approval says so in the log and in openttd://approvals (settled_by).
+ */
+static void SettleDueApprovals()
+{
+	if (_deadline_policy.ticks == 0) return;
+	const uint64_t now = (uint64_t)TimerGameTick::counter;
+	const uint64_t days = _deadline_policy.ticks / detail::DEADLINE_DAY_TICKS;
+	std::optional<std::vector<detail::ApproverSeat>> seats; // read once, and only when one is due
+	for (auto &a : _approvals) {
+		/* Due at all? ChatDecidable reads the command catalogue, so it is asked only of a due one. */
+		if (detail::DeadlineDue(a.state == ApprovalState::Pending, a.created_tick, now, _deadline_policy, false, false) == detail::DeadlineAction::None) continue;
+		if (!seats.has_value()) seats = CurrentApproverSeats();
+		const int company = CompanyOf(a);
+		const bool chat_scoped = ChatDecidable(a);
+		const bool approver_company = a.approver_at_creation && detail::ApproverPlays(*seats, company);
+		if (detail::DeadlineDue(true, a.created_tick, now, _deadline_policy, chat_scoped, approver_company) == detail::DeadlineAction::Execute) {
+			a.settled_by = fmt::format("deadline approve (approver in company {})", company);
+			std::string message;
+			bool executed = ApproveById(a.id, message, fmt::format("deadline (the operator's standing verdict: approve; a registered approver plays company {})", company));
+			Debug(Facility::Net, Severity::Error, "[prismatic-mcp] deadline: approval #{} unanswered after {} game day(s): {}", a.id, days, message);
+			if (executed || a.state != ApprovalState::Pending) continue;
+			/* Refused (expired, say): retired, never tried again at every poll. */
+			a.settled_by = "deadline keep (approve refused: " + message + ")";
+		} else if (_deadline_policy.verdict == detail::DeadlineVerdict::Approve && chat_scoped) {
+			/* approve stands in only for an approver of the company it names, when asked and now. */
+			a.settled_by = company < 0 ? "deadline keep (it names no company)"
+				: fmt::format("deadline keep (no registered approver played company {} {})", company, a.approver_at_creation ? "at the deadline" : "when it was asked");
+		} else {
+			a.settled_by = "deadline keep";
+		}
+		a.state = ApprovalState::Denied;
+		Debug(Facility::Net, Severity::Error, "[prismatic-mcp] deadline: approval #{} ({}) retired unanswered after {} game day(s); nothing enacted",
+			a.id, a.tool, days);
+	}
+}
+
+bool SetApprovalDeadline(std::string_view days, std::string_view verdict, std::string &message)
+{
+	auto policy = detail::ParseDeadlinePolicy(days, verdict);
+	if (!policy.has_value()) {
+		message = "Usage: prismatic_mcp approval_deadline <game days 0-3650, 0 = off> [keep|approve]";
+		return false;
+	}
+	_deadline_policy = *policy;
+	message = DescribeApprovalDeadline();
+	return true;
+}
+
+std::string DescribeApprovalDeadline()
+{
+	if (_deadline_policy.ticks == 0) return "approval deadline: off (a pending approval waits until it expires)";
+	return fmt::format("approval deadline: {} game day(s), then {} ({})", _deadline_policy.ticks / detail::DEADLINE_DAY_TICKS,
+		detail::DeadlineVerdictName(_deadline_policy.verdict),
+		_deadline_policy.verdict == detail::DeadlineVerdict::Approve
+			? "executes what a chat approver may decide for a company a registered approver plays, retires the rest"
+			: "retires it unanswered, enacting nothing");
+}
+
+bool DenyById(uint64_t id, std::string &message, std::string_view via)
 {
 	PendingApproval *a = FindApproval(id);
 	if (a == nullptr) { message = fmt::format("no approval #{}", id); return false; }
+	/* A decided approval stays as it was decided: denying a consumed one would relabel an action
+	 * that ran. */
+	if (a->state != ApprovalState::Pending) { message = fmt::format("approval #{} is not pending", id); return false; }
 	a->state = ApprovalState::Denied;
+	if (!via.empty()) a->settled_by = fmt::format("denied via {}", via);
 	message = fmt::format("denied #{}", id);
 	return true;
 }
@@ -1654,9 +2496,9 @@ std::string DecisionTrace(int max_rows)
 	if (start < 0) start = 0;
 	for (size_t i = (size_t)start; i < _provenance.size(); i++) {
 		const auto &p = _provenance[i];
-		s += fmt::format("decision #{} approval #{} {} result={} verdict={} req_tick={} obs_tick={}\n",
+		s += fmt::format("decision #{} approval #{} {} result={} verdict={} req_tick={} obs_tick={}{}\n",
 			p.decision_id, p.approval_id, p.action_type, p.command_result, p.verdict,
-			p.requested_tick, p.observed_tick);
+			p.requested_tick, p.observed_tick, p.approved_via.empty() ? "" : " via=" + p.approved_via);
 	}
 	return s;
 }
@@ -1667,11 +2509,12 @@ std::string GetStatusLine()
 	s += _mcp.running ? " running" : " stopped";
 	if (_mcp.running) {
 		s += " endpoint=" + GetEndpoint();
-		s += " read_only=true";
 		s += " requests=" + fmt::format("{}", _mcp.requests_total);
 		s += " denied=" + fmt::format("{}", _mcp.requests_denied);
 		s += " conns=" + fmt::format("{}", _mcp.conns.size());
 	}
+	/* The same derived values as openttd://mcp/status: what this build and process can do, running or not. */
+	s += " " + detail::CapabilitiesLine(ServerCapabilities());
 	return s;
 }
 
