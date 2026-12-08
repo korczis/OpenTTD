@@ -72,7 +72,9 @@ function PrismaticAI::LineRecord(slot, line) {
 		"|depot=" + line.depot + "|trains_max=" + line.trains_max + "|wagons_fit=" + fit +
 		"|tiles=" + (line.path.len() + (("path2" in line) ? line.path2.len() : 0)) +
 		/* A double-track line (rail.nut BuildDoubleRailLineAndTrain) says so; a single one as before. */
-		(("path2" in line) ? "|double=1" : "") + "|state=" + (line.closed ? "closed" : "open");
+		(("path2" in line) ? "|double=1" : "") + "|first=" + (("first" in line) ? line.first : -1) +
+		"|restored=" + line.restored + "|state=" + (line.closed ? "closed" : (("closing" in line) ? "closing" :
+			(PrismaticAI.LineHalted(line) ? "halted" : "open")));
 }
 
 /* The game month now, to log every line's record once a month. */
@@ -109,6 +111,9 @@ function PrismaticAI::ResizeTrain(line, train, want) {
  * none is left, its track, its own platforms and throats and its depot are removed (a crossing keeps
  * its road, a joined station keeps the other lines' platforms). Returns true when it is gone. */
 function PrismaticAI::CloseLine(slot, line) {
+	/* Closing is a lifecycle transition, not an empty line waiting for a new train. It stays
+	 * latched while depot orders/sales finish, including when the external target changes. */
+	line.closing <- true;
 	local trains = PrismaticAI.TrainsOf(line);
 	foreach (t in trains) {
 		if (this.selling.rawin(t)) continue;
@@ -196,7 +201,7 @@ function PrismaticAI::ReconcileLines(reserve) {
 		/* The external steward's setting, else the in-bot steward's target (steward.nut). */
 		local want_trains = this.EffectiveTarget(slot, "trains");
 		local want_wagons = this.EffectiveTarget(slot, "wagons");
-		if (want_trains == 0) { this.CloseLine(slot, line); continue; }
+		if (want_trains == 0 || ("closing" in line)) { this.CloseLine(slot, line); continue; }
 		local trains = PrismaticAI.TrainsOf(line);
 		if (want_wagons > 0) {
 			if (!("wagons_fit" in line)) PrismaticAI.LineRecord(slot, line);

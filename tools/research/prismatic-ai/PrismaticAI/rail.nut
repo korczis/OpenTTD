@@ -1522,7 +1522,7 @@ function PrismaticAI::FirstTrainPrice(line) {
 function PrismaticAI::KeepLinesServed(reserve) {
 	foreach (i, line in RAIL_LINES) {
 		/* A line whose track cannot be repaired or whose trains get lost gets no train (events.nut). */
-		if (line.restored >= 2 || line.closed || PrismaticAI.LineHalted(line) || PrismaticAI.LineTarget(i + 1, "trains") == 0) continue;
+		if (line.restored >= 2 || line.closed || ("closing" in line) || PrismaticAI.LineHalted(line) || this.EffectiveTarget(i + 1, "trains") == 0) continue;
 		/* A train of this line: a rail vehicle with orders to both of its stations (two lines may
 		 * share a station since a second platform joins it). */
 		/* Its own trains only (lines.nut TrainsOf): a line sharing both stations with another is not

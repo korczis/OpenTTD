@@ -653,7 +653,6 @@ function PrismaticAI::Start() {
 		}
 		/* Every rail line keeps a train: one lost at a level crossing or sold is replaced, and a line
 		 * that never had one (KeepTrainlessLine, AdoptTrainlessLines) gets its first. */
-		PrismaticAI.KeepLinesServed(b.cash_reserve);
 		/* Each line runs what the steward's targets say (lines.nut), and its record is logged again
 		 * once a game month so a steward started late still finds it. */
 		/* With self_steward, the bot sets its own line targets once a game month (steward.nut). */
@@ -664,6 +663,9 @@ function PrismaticAI::Start() {
 			if (!frozen) this.FeedStations(b);
 		}
 		this.ReconcileLines(b.cash_reserve);
+		/* Replenishment consumes the same effective target as reconciliation, after closures have
+		 * been decided. A self-steward closure must never buy a replacement for the train it sold. */
+		this.KeepLinesServed(b.cash_reserve);
 		/* Better engines than the ones it runs replace them at their next depot visit (modernize.nut). */
 		/* Only with money idle (b.rich): a replacement costs a new vehicle's price (modernize.nut). */
 		if (b.modernize == 1 && PrismaticAI.MonthKey() != this.month) {
