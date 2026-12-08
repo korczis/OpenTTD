@@ -68,7 +68,7 @@ is not a page of the panel shell.
   `research/results/battle-20261119T053541-155d18ea.json` and the others of `research/results/`.
 - **tested**: `tools/research/test_ai_battle.py`, among its cases `cmd_fitness` end to end against
   a fake game binary (`tools/research/test_ai_battle.py:303:cmd_fitness`).
-- **gated**: `tools/gate.sh change` runs `battle.py check` (`tools/gate.sh:638:check`) and every
-  `test_*.py` under line tracing (`tools/gate.sh:681:changed`), and so does CI
+- **gated**: `tools/gate.sh change` runs `battle.py check` (`tools/gate.sh:641:check`) and every
+  `test_*.py` under line tracing (`tools/gate.sh:684:changed`), and so does CI
   (`.github/workflows/surfaces.yml:89:changed`).
 - **documented**: `research/ai-battle/README.md`.

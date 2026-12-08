@@ -51,7 +51,7 @@ overwritten on every sync, so an edit made there is lost.
   `tools/surfaces/test_facts_site_only.py:48:test_a_site_only_fact_is_not_written_into_the_region`
   and `tools/surfaces/test_maturity.py`.
 - **gated**: the pre-commit hook (`.ai/repo/policy.yaml:206:surfaces`), `tools/gate.sh change`
-  (`tools/gate.sh:634:check`) and CI, which runs both the check and the tests
+  (`tools/gate.sh:637:check`) and CI, which runs both the check and the tests
   (`.github/workflows/surfaces.yml:64:check`, `.github/workflows/surfaces.yml:67:unittest`).
 - **documented**: `README.md` and `tools/surfaces/README.md`. The second is not in `docs:`: no
   source class of `.ai/repo/knowledge/sources.yaml` indexes a README under `tools/`, so
