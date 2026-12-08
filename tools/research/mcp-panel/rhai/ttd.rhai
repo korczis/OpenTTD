@@ -72,13 +72,18 @@ fn start_ai(name, settings) {
     if settings == "" { con_start_ai(name) } else { con_start_ai(`${name} ${settings}`) }
 }
 
-/// Pause or resume through MCP: submit, wait for the operator's approval, resubmit, and check the
-/// effect. Returns the executed answer, or throws when no approval arrives within `seconds`.
+/// Pause or resume through MCP: submit once, wait for the operator's approval (the game server
+/// carries it out the moment it is given, ADR 0038; nothing resubmits), and check the effect.
+/// Returns the executed answer; throws when the request is refused (a full approval queue), or
+/// when no approval arrives within `seconds`.
 fn set_pause(on, seconds) {
     // Through the panel, so the request shows up under "Pending approvals" with an Approve
-    // button; the panel resubmits it once approved.
+    // button; approving it executes it on the game server.
     let first = pause(on);
     if first.status == "executed" { return first; }
+    if first.status != "pending_approval" || first.approval_id == () {
+        throw `set_pause(${on}) was not queued for approval: ${first.status ?? "no status"}${if first.error == () { "" } else { ` (${first.error})` }}`;
+    }
     let id = first.approval_id;
     print(`  waiting for the operator to approve #${id} (panel Approve, or auto-approve)`);
     for i in 0..seconds {
@@ -89,7 +94,7 @@ fn set_pause(on, seconds) {
                 if s.paused == on { return #{ status: "executed", approval_id: id, paused: s.paused }; }
                 sleep(500);
             }
-            throw `approval #${id} was consumed but the game is not ${if on { "paused" } else { "running" }}`;
+            throw `approval #${id} left the queue (approved, denied or expired) but the game is not ${if on { "paused" } else { "running" }}`;
         }
     }
     // Withdraw the request, so a late Approve cannot pause the game with nobody left to resume it.
@@ -172,3 +177,28 @@ fn ask_owner(question, seconds) {
 /// (style, town, tile, x, y, vehicle, company, title), see POST /api/news.
 fn news(text) { api_newsShow(#{ text: text }) }
 fn news(text, options) { options.text = text; api_newsShow(options) }
+
+/// The owner's company (0-based; company 1 in the game), the one source every service asks: the
+/// $OWNER_COMPANY override when set; else where a registered approver plays now (openttd://approvals
+/// data.approver_companies, research/coplay.md: the owner co-plays as the registered approver); else
+/// the first company the panel's AI runs (api_bots().running, status().ai); () while none is known.
+/// A failed read only skips that source.
+fn owner_company() {
+    let fixed = env("OWNER_COMPANY");
+    if fixed != "" { return parse_int(fixed); }
+    let seats = [];
+    try { seats = read("openttd://approvals").data.approver_companies ?? []; } catch { }
+    for s in seats {
+        if type_of(s.company) != "()" { return as_company(s.company); }
+    }
+    let ai = "";
+    let running = [];
+    try { ai = status().ai ?? ""; running = api_bots().running ?? []; } catch { }
+    for r in running {
+        if ai == "" || r.ai == ai { return as_company(r.id); }
+    }
+    ()
+}
+
+/// A company id as an integer, whichever number type the JSON gave.
+fn as_company(x) { if type_of(x) == "f64" { x.to_int() } else { x } }

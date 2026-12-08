@@ -100,15 +100,8 @@ pub fn rollback_directive(snapshot: &Value, company: i64, prior: Option<&Value>,
     let block = json!({"schema": DECISION_SCHEMA, "decision": decision["id"], "snapshot_digest": snapshot["body"]["digest"],
         "snapshot_tick": at["tick"], "idempotency_key": key, "policy": format!("{}@{}", ROLLBACK_POLICY.0, ROLLBACK_POLICY.1),
         "valid_until": valid_until, "settings_digest": settings_digest(&settings), "mode": "live"});
-    let mut errs = Vec::new();
-    for r in [&hold, &decision] {
-        if let Err(e) = validate_record(r) {
-            errs.extend(e);
-        }
-    }
-    if let Err(e) = validate_decision_block(&block) {
-        errs.extend(e);
-    }
+    let errs: Vec<Refusal> = [&hold, &decision].into_iter().filter_map(|r| validate_record(r).err()).flatten()
+        .chain(validate_decision_block(&block).err().into_iter().flatten()).collect();
     if !errs.is_empty() {
         return Err(errs);
     }
@@ -581,6 +574,13 @@ impl Catalogue {
         }
         Ok(Catalogue { kernels, digest: digest(answer), commit: commit.to_ascii_lowercase() })
     }
+    /// A recorded catalogue: `{"kernels": [...], "commit": ...}` as
+    /// tools/research/schema/fixtures/battlebrain/catalogue.json keeps the runner's answer, or
+    /// the same under `value`.
+    pub fn from_value(v: &Value) -> Result<Catalogue, Refusal> {
+        let v = v.get("value").unwrap_or(v);
+        Catalogue::from_runner(&v["kernels"], v["commit"].as_str().unwrap_or_default())
+    }
     pub fn kernel(&self, id: &str) -> Option<&Kernel> {
         self.kernels.iter().find(|k| k.id == id)
     }
@@ -643,7 +643,9 @@ pub fn validate_invocation(inv: &Value, cat: &Catalogue) -> Result<(), Vec<Refus
 // Capabilities (Phase 05, I0098): what Battlebrain needs computed, as typed requirements, and the
 // kernels of the discovered catalogue that satisfy them. The requirement table is the one place a
 // capability is declared; the adapter registry is the one explicit list of kernel ids in this
-// crate's contract layer, at the protocol boundary where AlgoGlyph publishes no schema yet.
+// crate's contract layer, at the protocol boundary where AlgoGlyph publishes no schema yet. What
+// the pinned AlgoGlyph source does state (engine, input keys and types, output keys) is read from
+// the derived contracts (I0228) first; an adapter keeps only what no source states.
 // ---------------------------------------------------------------------------------------------
 
 /// The version of a capability-match decision (the `params` of a capability-match inference).
@@ -656,12 +658,12 @@ pub const FIELD_KINDS: &[&str] = &["amount", "amount[]", "number", "number[]", "
 /// Why a capability resolved to no kernel.
 pub const MATCH_REFUSALS: &[&str] = &["unknown_capability", "no_adapter", "kernel_expired", "no_match", "ambiguous_capability"];
 /// Why one candidate kernel was rejected for a capability.
-pub const CANDIDATE_REJECTIONS: &[&str] = &["kernel_absent", "engine_mismatch", "unmapped_field", "unknown_field", "input_shape_drift"];
+pub const CANDIDATE_REJECTIONS: &[&str] = &["kernel_absent", "engine_mismatch", "unmapped_field", "unknown_field", "input_shape_drift", "output_shape_drift", "type_mismatch"];
 /// The ranking among compatible kernels, in order. It is deterministic and uses only the adapter
 /// and the catalogue; a tie after every rule is refused, never broken by name.
 pub const RANKING: &[&str] = &[
     "exact: a kernel whose adapter states it returns an optimal answer ranks above a heuristic one",
-    "verified: a kernel whose catalogue input shape declares every key the adapter maps ranks above one whose shape is opaque",
+    "verified: a kernel whose derived contract (or, without one of the catalogue's commit, the catalogue's input shape) declares every key the adapter maps ranks above one whose shape is opaque",
     "a tie after both rules is refused as ambiguous_capability; a kernel id never breaks a tie",
 ];
 
@@ -714,11 +716,28 @@ pub const CAPABILITIES: &[Capability] = &[
             field("to", "tile", None, "the second station site's end tile and entry {x, y, dir}"),
             field("map", "resource", None, "openttd://map data"),
             field("prices", "resource", None, "openttd://economy/prices data: only with it is the price in game money"),
+            field("blocked", "list", None, "optional: [x, y] tiles the route may not use (a transfer yard proven beside another line, yards.rs)"),
         ],
         outputs: &[
             field("status", "status", None, "found | unreachable | budget; only found prices a line"),
             field("price", "amount", Some("money"), "what the route costs to build, in game money"),
             field("pieces", "list", None, "the track pieces, bridges and tunnels to lay"),
+        ],
+    },
+    Capability {
+        id: "routes-by-return",
+        goal: "for each demand between two places, its routes of one or two legs over the modes on offer, ranked by return on investment",
+        used_by: "the planner's investment run (invest.rs decide, mcp-plan --invest); its routes enter the portfolio, Battlebrain reads none of them",
+        inputs: &[
+            field("places", "list", None, "every town and freight industry {id, x, y}; any of them may be a hub"),
+            field("demands", "list", None, "{id, from, to, cargo, volume, payment, td1, td2, two_way?}: one per town pair and freight pair"),
+            field("modes", "list", None, "{mode, build_per_tile, terminal, vehicles: {cargo: vehicle}, overhead_periods, min_leg?, max_leg?}"),
+            field("prebuilt", "list", None, "{from, to, mode}: links that exist already and cost nothing to build"),
+        ],
+        outputs: &[
+            field("routes", "list", None, "per demand, in the input's order, its routes with legs, fleet, investment, score and roi"),
+            field("chosen", "list", None, "{demand, option}: each demand's route the answer chose, at most once"),
+            field("why", "list", None, "{demand, mode, roi, runner_up?}: why each demand's first route ranked first"),
         ],
     },
 ];
@@ -728,16 +747,83 @@ pub fn capability(id: &str) -> Option<&'static Capability> {
     CAPABILITIES.iter().find(|c| c.id == id)
 }
 
+/// The kernel contracts derived from the pinned AlgoGlyph source (I0228, `algoglyph-contracts`),
+/// a generated artifact committed beside the catalogue fixture.
+pub const DERIVED_CONTRACTS_PATH: &str = "tools/research/schema/derived/algoglyph-contracts.json";
+const DERIVED_CONTRACTS: &str = include_str!("../../schema/derived/algoglyph-contracts.json");
+
+/// The derived contracts as committed (`algoglyph-derived-contracts/v1`); Null if they do not parse.
+pub fn derived_contracts() -> &'static Value {
+    static C: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    C.get_or_init(|| serde_json::from_str(DERIVED_CONTRACTS).unwrap_or(Value::Null))
+}
+
+/// The derived contract of `kernel`, and whether it was derived at `commit` (the catalogue's): only
+/// a contract of the catalogue's own commit speaks for the kernel's keys.
+fn contract_of<'a>(contracts: &'a Value, kernel: &str, commit: &str) -> Option<(&'a Value, bool)> {
+    let c = contracts["contracts"].as_array()?.iter().find(|c| c["id"] == kernel)?;
+    Some((c, contracts["source"]["commit"] == commit))
+}
+
+/// The JSON types a derived schema states (`type`, an `enum`'s values, an `anyOf`'s members).
+fn json_types(s: &Value) -> Vec<String> {
+    let mut out: Vec<String> = match &s["type"] {
+        Value::String(t) => vec![t.clone()],
+        Value::Array(ts) => ts.iter().filter_map(|t| t.as_str().map(str::to_string)).collect(),
+        _ => vec![],
+    };
+    for v in s["enum"].as_array().into_iter().flatten() {
+        out.push(match v {
+            Value::String(_) => "string",
+            Value::Number(_) => "number",
+            _ => "other",
+        }.to_string());
+    }
+    for a in s["anyOf"].as_array().into_iter().flatten() {
+        out.extend(json_types(a));
+    }
+    out
+}
+
+/// Whether a requirement field of `kind` can be carried by a kernel field of schema `s`. A schema
+/// that states no type cannot contradict it.
+fn kind_fits(kind: &str, s: &Value) -> bool {
+    let types = json_types(s);
+    let numeric = |t: &str| t == "number" || t == "integer";
+    let want = |t: &str| match kind {
+        "amount" | "number" => numeric(t),
+        "amount[]" | "number[]" | "index[]" | "list" => t == "array",
+        "tile" | "resource" => t == "object",
+        _ => t == "string",
+    };
+    if !types.is_empty() && !types.iter().any(|t| want(t)) {
+        return false;
+    }
+    let items = json_types(&s["items"]);
+    !(kind.ends_with("[]") && !items.is_empty() && !items.iter().any(|t| numeric(t)))
+}
+
+/// What an adapter still keeps by hand, and why no source gives it (I0228). Everything else about
+/// a kernel (its engine, its input keys and their types, its output keys) is read from its derived
+/// contract.
+pub const ADAPTER_HAND_KEPT: &[(&str, &str)] = &[
+    ("capability", "Battlebrain's own vocabulary; AlgoGlyph describes kernels, never capabilities (the proposal's Not proposed)"),
+    ("inputs, outputs (the mapping)", "which kernel key carries which requirement field is a choice of meaning (costs -> weights) no source states; each mapped key and its JSON type are checked against the derived contract"),
+    ("conversion", "a caller-side unit conversion (money -> thousands); it stays the caller's by the proposal"),
+    ("exact, exact_because", "no kernel declares optimality; the evidence is a test against an independent reference, which the adapter cites"),
+    ("units", "no kernel declares a unit for any field"),
+    ("check", "the caller's domain check of an answer against its input; it stays the caller's by the proposal"),
+];
+
 /// An adapter: the declaration that one kernel of the catalogue satisfies one capability, how each
 /// requirement field maps onto the kernel's input and output, and the domain check its output must
 /// pass. It is the one explicit kernel list, at a protocol boundary: the runner's answers carry no
-/// schema. Owner: `ADAPTER_OWNER`; retirement: `ADAPTER_RETIREMENT`.
+/// schema, and it holds only what the derived contracts cannot give (`ADAPTER_HAND_KEPT`).
+/// Owner: `ADAPTER_OWNER`; retirement: `ADAPTER_RETIREMENT`.
 #[derive(Clone, Copy)]
 pub struct Adapter {
     pub capability: &'static str,
     pub kernel: &'static str,
-    /// The engine the catalogue must list the kernel with.
-    pub engine: &'static str,
     /// (requirement input, kernel input key, conversion).
     pub inputs: &'static [(&'static str, &'static str, &'static str)],
     /// (requirement output, path in the kernel's answer).
@@ -752,14 +838,13 @@ pub struct Adapter {
 /// Who owns the adapter registry.
 pub const ADAPTER_OWNER: &str = "battlebrain (tools/research/mcp-rhai/src/battlebrain_contract.rs, research/battlebrain/README.md)";
 /// When the adapter registry retires.
-pub const ADAPTER_RETIREMENT: &str = "when AlgoGlyph publishes, per kernel, a versioned input and output schema with units (research/battlebrain/algoglyph-contract-proposal.md): the matcher then reads the mapping from the catalogue, and an adapter shrinks to its domain check or goes";
+pub const ADAPTER_RETIREMENT: &str = "when AlgoGlyph publishes, per kernel, a versioned input and output schema with units and exactness (research/battlebrain/algoglyph-contract-proposal.md): the keys and types are already derived from its source (I0228), so an adapter then shrinks to its mapping and domain check, or goes";
 
 /// The adapters, declared once. Nothing else in the contract layer names a kernel.
 pub const ADAPTERS: &[Adapter] = &[
     Adapter {
         capability: "portfolio-within-budget",
         kernel: "knapsack-dp",
-        engine: "grid",
         inputs: &[
             ("costs", "weights", "ceil(money / 1000): the kernel counts integer thousands (cargo.rs portfolio)"),
             ("values", "values", "as is"),
@@ -767,25 +852,63 @@ pub const ADAPTERS: &[Adapter] = &[
         ],
         outputs: &[("chosen", "result.items"), ("total_value", "result.best")],
         exact: true,
-        exact_because: "dynamic programming over integer capacities: the optimum of the 0/1 knapsack",
+        exact_because: "dynamic programming over integer capacities: the optimum of the 0/1 knapsack, held to brute force by algoglyph test/flow-cli.test.ts 'knapsack-dp finds the best value and a set of items that achieves it'",
         check: check_knapsack,
     },
     Adapter {
         capability: "rail-line-price",
         kernel: "track-planning",
-        engine: "custom",
         inputs: &[
             ("from", "from", "the station tile itself, leaving by its exit (linecost.rs endpoints)"),
             ("to", "to", "the station tile itself, entered against its exit"),
             ("map", "map", "as read; ways, terrain and bridges ride along (hub_algoglyph.rs track_input)"),
             ("prices", "prices", "as read; without it result.money is null and result.cost is in tile units"),
+            ("blocked", "blocked", "as is; left out when nothing is blocked"),
         ],
         outputs: &[("status", "result.status"), ("price", "result.money"), ("pieces", "result.pieces")],
         exact: true,
-        exact_because: "A* with an admissible heuristic, tested against Dijkstra (algoglyph src/plates/track-planning/plan.ts): the least-cost route of its cost model",
+        exact_because: "A* with an admissible heuristic, held to Dijkstra by algoglyph test/track-planning.test.ts 'A* finds Dijkstra's optimum with no more expansions, and every plan validates' (src/plates/track-planning/plan.ts): the least-cost route of its cost model",
         check: check_track,
     },
+    Adapter {
+        capability: "routes-by-return",
+        kernel: "transport-investment",
+        inputs: &[
+            ("places", "places", "as is (invest.rs input)"),
+            ("demands", "demands", "as is; volume a month, payment and td1/td2 from openttd://engines cargos"),
+            ("modes", "modes", "as is; vehicles keyed by cargo; params (payback, load factor, max_legs 2, k 8, one_per_source off) ride along"),
+            ("prebuilt", "prebuilt", "as is: road-connected town pairs for the bus"),
+        ],
+        outputs: &[("routes", "result.options"), ("chosen", "result.chosen"), ("why", "result.why")],
+        exact: false,
+        exact_because: "only the k fastest routes of each demand (Yen's k-shortest paths, params.k) are priced and ranked by ROI (algoglyph src/plates/transport-investment/invest.ts): the best of those, not of every route",
+        check: check_routes,
+    },
 ];
+
+#[allow(dead_code)] // the planner (cargo.rs `Kernels`) calls these; battlebrain and mcp-panel do not
+impl Adapter {
+    /// The kernel input key that requirement field `field` maps to.
+    pub fn input_key(&self, field: &str) -> Option<&'static str> {
+        self.inputs.iter().find(|m| m.0 == field).map(|m| m.1)
+    }
+    /// The kernel input for requirement fields given by name: each under the key the adapter maps
+    /// it to. A field the adapter does not map is refused, never passed under its own name.
+    pub fn input(&self, fields: &[(&str, Value)]) -> Result<Value, Refusal> {
+        let mut out = Map::new();
+        for (f, v) in fields {
+            let key = self.input_key(f).ok_or_else(|| Refusal::new("unmapped_field", &format!("inputs.{f}"), format!("the adapter of {} maps no input {f:?}", self.kernel)))?;
+            out.insert(key.to_string(), v.clone());
+        }
+        Ok(Value::Object(out))
+    }
+    /// The value of requirement output `field` in a kernel answer: the answer's path the adapter
+    /// maps it to (`result.items` is answer.result.items). None when it is not there.
+    pub fn output<'v>(&self, answer: &'v Value, field: &str) -> Option<&'v Value> {
+        let path = self.outputs.iter().find(|m| m.0 == field)?.1;
+        path.split('.').try_fold(answer, |v, k| v.get(k))
+    }
+}
 
 fn check_knapsack(input: &Value, output: &Value) -> Result<(), Refusal> {
     let res = output.get("result").unwrap_or(output);
@@ -835,6 +958,43 @@ fn check_track(input: &Value, output: &Value) -> Result<(), Refusal> {
     Ok(())
 }
 
+fn check_routes(input: &Value, output: &Value) -> Result<(), Refusal> {
+    let res = output.get("result").unwrap_or(output);
+    let demands: Vec<&Value> = input.get("demands").and_then(Value::as_array)
+        .ok_or_else(|| Refusal::new("invalid_input", "demands", "the input has no demands"))?.iter().map(|d| &d["id"]).collect();
+    // The kernel answers one route list per demand, in the input's order (algoglyph
+    // src/plates/transport-investment/invest.ts, Plan.options).
+    let options = res.get("options").and_then(Value::as_array).ok_or_else(|| Refusal::new("invalid_output", "result.options", "the answer has no routes"))?;
+    if options.len() != demands.len() {
+        return Err(Refusal::new("invalid_output", "result.options", format!("{} route lists for {} demands", options.len(), demands.len())));
+    }
+    for (i, (routes, d)) in options.iter().zip(&demands).enumerate() {
+        let path = format!("result.options.{i}");
+        let routes = routes.as_array().ok_or_else(|| Refusal::new("invalid_output", &path, "a demand's routes are not a list"))?;
+        for r in routes {
+            if r.get("demand") != Some(*d) {
+                return Err(Refusal::new("invalid_output", &path, format!("a route of demand {d} names demand {}", r.get("demand").unwrap_or(&Value::Null))));
+            }
+            let money = |k: &str| r.get(k).and_then(Value::as_f64).filter(|v| v.is_finite());
+            if !money("investment").is_some_and(|v| v >= 0.0) || money("score").is_none() {
+                return Err(Refusal::new("invalid_output", &path, format!("a route of demand {d} has no finite non-negative investment and finite score")));
+            }
+        }
+    }
+    let chosen = res.get("chosen").and_then(Value::as_array).ok_or_else(|| Refusal::new("invalid_output", "result.chosen", "the answer chose nothing, not even an empty list"))?;
+    let mut seen = std::collections::BTreeSet::new();
+    for c in chosen {
+        let d = c.get("demand").unwrap_or(&Value::Null);
+        if !demands.contains(&d) || !seen.insert(d.to_string()) {
+            return Err(Refusal::new("invalid_output", "result.chosen", format!("demand {d} is not one of the input's, or is chosen twice")));
+        }
+        if c.pointer("/option/demand") != Some(d) {
+            return Err(Refusal::new("invalid_output", "result.chosen", format!("the route chosen for demand {d} is not one of its own")));
+        }
+    }
+    Ok(())
+}
+
 /// Domain checks of a kernel's output against its input, by the adapter registry (`ADAPTERS`): a
 /// kernel without an adapter is accepted only as opaque evidence, never as a candidate's cost or
 /// selection. A kernel with several adapters must pass every one of their checks.
@@ -880,24 +1040,50 @@ fn requirement_json(c: &Capability) -> Value {
     json!({"id": c.id, "goal": c.goal, "used_by": c.used_by, "inputs": f(c.inputs), "outputs": f(c.outputs)})
 }
 
-/// The rejections of one adapter for its capability against the catalogue, and the evidence on it.
-fn judge(c: &Capability, a: &Adapter, cat: &Catalogue) -> Value {
+/// The rejections of one adapter for its capability against the catalogue and the derived
+/// contracts, and the evidence on it. The derived contract of the catalogue's own commit speaks
+/// for the kernel's keys and types; without one, the catalogue's input shape does. The engine a
+/// derived contract states is expected whatever its commit.
+fn judge(c: &Capability, a: &Adapter, cat: &Catalogue, contracts: &Value) -> Value {
     let mut why = Vec::new();
     let k = cat.kernel(a.kernel);
+    let derived = contract_of(contracts, a.kernel, &cat.commit);
+    let current = derived.filter(|(_, same)| *same).map(|(d, _)| d);
+    let field = |fs: &'static [Field], name: &str| fs.iter().find(|f| f.name == name).copied();
     let mut shape = Value::Null;
     match k {
         None => why.push(Refusal::new("kernel_absent", "kernel.id", format!("{} is not in the catalogue {} at {}: the adapter has expired", a.kernel, cat.digest, cat.commit))),
         Some(k) => {
-            if k.engine != a.engine {
-                why.push(Refusal::new("engine_mismatch", "kernel.engine", format!("the adapter expects engine {:?}, the catalogue lists {:?}", a.engine, k.engine)));
+            if let Some((d, _)) = derived.filter(|(d, _)| d["engine"].as_str() != Some(k.engine.as_str())) {
+                why.push(Refusal::new("engine_mismatch", "kernel.engine", format!("the derived contract ({DERIVED_CONTRACTS_PATH}, algoglyph {}) states engine {}, the catalogue lists {:?}", contracts["source"]["commit"].as_str().unwrap_or("?"), d["engine"], k.engine)));
             }
             let mut opaque = false;
-            for (_, key, _) in a.inputs {
+            for (req, key, _) in a.inputs {
                 let top = key.split('.').next().unwrap_or(key);
-                match shape_declares(k.input.as_deref(), top) {
-                    None => opaque = true,
-                    Some(true) => {}
-                    Some(false) => why.push(Refusal::new("input_shape_drift", &format!("input.{top}"), format!("the catalogue's input shape of {} no longer declares {top:?}", a.kernel))),
+                match current.map(|d| d["input"]["properties"].get(top)) {
+                    Some(None) => why.push(Refusal::new("input_shape_drift", &format!("input.{top}"), format!("the derived contract of {} declares no input key {top:?}", a.kernel))),
+                    Some(Some(p)) => {
+                        if let Some(f) = field(c.inputs, req).filter(|f| !kind_fits(f.kind, p)) {
+                            why.push(Refusal::new("type_mismatch", &format!("input.{top}"), format!("{} is {} but the derived contract of {} types {top} {:?}", f.name, f.kind, a.kernel, json_types(p))));
+                        }
+                    }
+                    None => match shape_declares(k.input.as_deref(), top) {
+                        None => opaque = true,
+                        Some(true) => {}
+                        Some(false) => why.push(Refusal::new("input_shape_drift", &format!("input.{top}"), format!("the catalogue's input shape of {} no longer declares {top:?}", a.kernel))),
+                    },
+                }
+            }
+            for (req, path) in a.outputs {
+                let key = path.strip_prefix("result.").unwrap_or(path).split('.').next().unwrap_or(path);
+                let Some(out) = current.map(|d| &d["output"]).filter(|o| o.is_object()) else { continue };
+                match out["properties"].get(key) {
+                    None => why.push(Refusal::new("output_shape_drift", &format!("output.{key}"), format!("the derived contract of {} answers no {key:?}", a.kernel))),
+                    Some(p) => {
+                        if let Some(f) = field(c.outputs, req).filter(|f| !kind_fits(f.kind, p)) {
+                            why.push(Refusal::new("type_mismatch", &format!("output.{key}"), format!("{} is {} but the derived contract of {} types {key} {:?}", f.name, f.kind, a.kernel, json_types(p))));
+                        }
+                    }
                 }
             }
             shape = json!(if opaque { "opaque" } else { "verified" });
@@ -916,8 +1102,10 @@ fn judge(c: &Capability, a: &Adapter, cat: &Catalogue) -> Value {
             }
         }
     }
+    let contract = current.map(|d| json!({"source": DERIVED_CONTRACTS_PATH, "commit": contracts["source"]["commit"], "module": d["module"]}));
     json!({"kernel": a.kernel, "engine": k.map(|k| k.engine.clone()), "compatible": why.is_empty(), "exact": a.exact,
-        "exact_because": a.exact_because, "shape": shape, "units": "asserted by the adapter; the catalogue states none",
+        "exact_because": a.exact_because, "shape": shape, "units": "asserted by the adapter; the pinned source states none",
+        "contract": contract, "hand_kept": ADAPTER_HAND_KEPT.iter().map(|(f, r)| json!({"field": f, "why": r})).collect::<Vec<_>>(),
         "mapping": {"inputs": a.inputs.iter().map(|(r, k, conv)| json!({"field": r, "kernel": k, "conversion": conv})).collect::<Vec<_>>(),
                     "outputs": a.outputs.iter().map(|(r, k)| json!({"field": r, "kernel": k})).collect::<Vec<_>>()},
         "rejected": why.iter().map(Refusal::to_json).collect::<Vec<_>>()})
@@ -933,10 +1121,15 @@ pub struct Match {
 }
 
 /// Select the kernel of the discovered catalogue that satisfies capability `cap`, using only what
-/// the catalogue says (id, engine, input shape) and the adapters. Every catalogue kernel is
-/// considered: those with an adapter for `cap` are judged, the rest are listed as unadapted.
-/// Nothing is executed.
+/// the catalogue says (id, engine, input shape), the contracts derived from the pinned AlgoGlyph
+/// source (`derived_contracts`) and the adapters. Every catalogue kernel is considered: those with
+/// an adapter for `cap` are judged, the rest are listed as unadapted. Nothing is executed.
 pub fn match_capability(cap: &str, cat: &Catalogue, adapters: &[Adapter]) -> Match {
+    match_capability_with(cap, cat, adapters, derived_contracts())
+}
+
+/// `match_capability` against the given derived contracts.
+pub fn match_capability_with(cap: &str, cat: &Catalogue, adapters: &[Adapter], contracts: &Value) -> Match {
     let catalogue = json!({"digest": cat.digest, "commit": cat.commit, "source": CATALOGUE_SOURCE, "kernels": cat.kernels.len()});
     let base = |requirement: Value, candidates: Vec<Value>, unadapted: Vec<&str>| json!({
         "schema": MATCH_SCHEMA, "requirement": requirement, "catalogue": catalogue,
@@ -960,7 +1153,7 @@ pub fn match_capability(cap: &str, cat: &Catalogue, adapters: &[Adapter]) -> Mat
         return finish(d, Err(Refusal::new("unknown_capability", "requirement.id", format!("no capability {cap:?} is declared (CAPABILITIES)"))));
     };
     let mine: Vec<&Adapter> = adapters.iter().filter(|a| a.capability == cap).collect();
-    let candidates: Vec<Value> = mine.iter().map(|a| judge(c, a, cat)).collect();
+    let candidates: Vec<Value> = mine.iter().map(|a| judge(c, a, cat, contracts)).collect();
     let unadapted: Vec<&str> = cat.kernels.iter().map(|k| k.id.as_str()).filter(|id| !mine.iter().any(|a| a.kernel == *id)).collect();
     let d = base(requirement_json(c), candidates.clone(), unadapted);
     if mine.is_empty() {
@@ -1198,8 +1391,10 @@ pub fn schema(name: &str) -> Option<Value> {
                         "required": ["kernel", "engine", "compatible", "exact", "shape", "mapping", "rejected"], "properties": {
                             "kernel": nonempty, "engine": {"type": ["string", "null"], "description": "as the catalogue lists it; null when absent"},
                             "compatible": {"type": "boolean"}, "exact": {"type": "boolean"}, "exact_because": nonempty,
-                            "shape": {"enum": ["verified", "opaque", null], "description": "verified: the catalogue's input shape declares every mapped key"},
-                            "units": nonempty, "mapping": {"type": "object"}, "rejected": {"type": "array", "items": refusal(CANDIDATE_REJECTIONS)}}}},
+                            "shape": {"enum": ["verified", "opaque", null], "description": "verified: the derived contract (or, without one of the catalogue's commit, the catalogue's input shape) declares every mapped key"},
+                            "units": nonempty, "mapping": {"type": "object"}, "rejected": {"type": "array", "items": refusal(CANDIDATE_REJECTIONS)},
+                            "contract": {"type": ["object", "null"], "description": format!("the derived contract the keys and types were checked against ({DERIVED_CONTRACTS_PATH}); null when none is of the catalogue's commit")},
+                            "hand_kept": {"type": "array", "description": "what the adapter still keeps by hand, each with why no source gives it", "items": {"type": "object", "required": ["field", "why"], "properties": {"field": nonempty, "why": nonempty}}}}}},
                     "unadapted": {"type": "array", "items": nonempty, "description": "the catalogue's kernels no adapter declares for this capability: considered, never chosen"},
                     "chosen": {"type": ["string", "null"]},
                     "why": {"type": ["string", "null"]},
@@ -1260,9 +1455,8 @@ mod tests {
     #[test]
     fn every_valid_fixture_is_accepted() {
         for (name, f) in fixtures("valid") {
-            if let Err(e) = check(&name, &f) {
-                panic!("{name} refused: {:?}", e);
-            }
+            let r = check(&name, &f);
+            assert!(r.is_ok(), "{name} refused: {r:?}");
         }
     }
 
@@ -1270,10 +1464,8 @@ mod tests {
     fn every_invalid_fixture_is_refused_with_its_code() {
         for (name, f) in fixtures("invalid") {
             let want = f["expect"].as_str().unwrap_or_else(|| panic!("{name}: an invalid fixture names its expected code"));
-            match check(&name, &f) {
-                Ok(()) => panic!("{name} was accepted"),
-                Err(e) => assert!(e.iter().any(|r| r.code == want), "{name}: expected {want}, got {:?}", e),
-            }
+            let e = check(&name, &f).err().unwrap_or_default();
+            assert!(e.iter().any(|r| r.code == want), "{name}: expected {want}, got {e:?} (an empty list: it was accepted)");
         }
     }
 
@@ -1357,7 +1549,44 @@ mod tests {
         assert!(domain_check("knapsack-dp", &input, &json!({"result": {"best": 110.0, "items": [1, 2]}})).is_err(), "over capacity");
         assert!(domain_check("knapsack-dp", &input, &json!({"result": {"best": 60.0, "items": [0, 0]}})).is_err(), "repeated item");
         assert!(domain_check("knapsack-dp", &input, &json!({"result": {"best": 99.0, "items": [0, 2]}})).is_err(), "best != sum");
-        assert_eq!(domain_check("transport-investment", &input, &json!({})).unwrap_err().code, "no_domain_check");
+        assert_eq!(domain_check("bayes-update", &input, &json!({})).unwrap_err().code, "no_domain_check");
+    }
+
+    #[test]
+    fn routes_must_answer_each_demand_with_its_own_routes() {
+        let input = json!({"demands": [{"id": "a"}, {"id": "b"}]});
+        let route = |d: &str| json!({"demand": d, "investment": 1000.0, "score": -5.0});
+        let ok = json!({"result": {"options": [[route("a")], []], "chosen": [{"demand": "a", "option": route("a")}], "why": []}});
+        assert!(domain_check("transport-investment", &input, &ok).is_ok());
+        let path = |input: &Value, v: Value| domain_check("transport-investment", input, &v).unwrap_err().path;
+        assert_eq!(domain_check("transport-investment", &json!({}), &ok).unwrap_err().code, "invalid_input");
+        assert_eq!(path(&input, json!({"result": {}})), "result.options");
+        assert_eq!(path(&input, json!({"result": {"options": [[]]}})), "result.options", "one list for two demands");
+        assert_eq!(path(&input, json!({"result": {"options": [7, []]}})), "result.options.0");
+        assert_eq!(path(&input, json!({"result": {"options": [[route("b")], []]}})), "result.options.0", "another demand's route");
+        for bad in [json!({"demand": "a", "investment": -1.0, "score": 1.0}), json!({"demand": "a", "investment": 1.0})] {
+            assert_eq!(path(&input, json!({"result": {"options": [[bad], []]}})), "result.options.0");
+        }
+        let with = |chosen: Value| json!({"result": {"options": [[route("a")], []], "chosen": chosen}});
+        assert_eq!(path(&input, json!({"result": {"options": [[], []]}})), "result.chosen");
+        assert_eq!(path(&input, with(json!([{"demand": "c", "option": route("c")}]))), "result.chosen", "unknown demand");
+        assert_eq!(path(&input, with(json!([{"demand": "a", "option": route("a")}, {"demand": "a", "option": route("a")}]))), "result.chosen", "twice");
+        assert_eq!(path(&input, with(json!([{"demand": "b", "option": route("a")}]))), "result.chosen", "another demand's route");
+    }
+
+    #[test]
+    fn an_adapter_maps_requirement_fields_onto_its_kernel() {
+        let a = &ADAPTERS[0];
+        assert_eq!(a.input_key("budget"), Some("capacity"));
+        assert_eq!(a.input_key("weights"), None, "a kernel key is not a requirement field");
+        assert_eq!(a.input(&[("costs", json!([1])), ("budget", json!(3))]).unwrap(), json!({"weights": [1], "capacity": 3}));
+        let e = a.input(&[("capacity", json!(3))]).unwrap_err();
+        assert_eq!((e.code, e.path.as_str()), ("unmapped_field", "inputs.capacity"));
+        let answer = json!({"result": {"items": [0, 2], "best": 9.0}});
+        assert_eq!(a.output(&answer, "chosen"), Some(&json!([0, 2])));
+        assert_eq!(a.output(&answer, "total_value"), Some(&json!(9.0)));
+        assert_eq!(a.output(&json!({"result": {}}), "chosen"), None);
+        assert_eq!(a.output(&answer, "price"), None, "a field the adapter does not map");
     }
 
     #[test]
@@ -1382,10 +1611,16 @@ mod tests {
 
     /// The real catalogue with `edit` applied to its kernel list: a synthetic catalogue.
     fn synthetic(edit: impl FnOnce(&mut Vec<Value>)) -> Catalogue {
-        let (k, commit) = real_kernels();
+        let (_, commit) = real_kernels();
+        synthetic_at(&commit, edit)
+    }
+
+    /// A synthetic catalogue said to come from another AlgoGlyph checkout than the derived contracts.
+    fn synthetic_at(commit: &str, edit: impl FnOnce(&mut Vec<Value>)) -> Catalogue {
+        let (k, _) = real_kernels();
         let mut list = k.as_array().unwrap().clone();
         edit(&mut list);
-        Catalogue::from_runner(&json!(list), &commit).unwrap()
+        Catalogue::from_runner(&json!(list), commit).unwrap()
     }
 
     fn code(m: &Match) -> &'static str {
@@ -1399,17 +1634,18 @@ mod tests {
             assert!(ids.insert(c.id), "{} is declared twice", c.id);
             for f in c.inputs.iter().chain(c.outputs) {
                 assert!(FIELD_KINDS.contains(&f.kind), "{}.{}: kind {}", c.id, f.name, f.kind);
-                match (f.kind.starts_with("amount"), f.unit) {
-                    (true, Some(u)) => assert!(UNITS.contains(&u), "{}.{}: unit {u}", c.id, f.name),
-                    (false, None) => {}
-                    other => panic!("{}.{}: an amount carries a unit and nothing else does ({other:?})", c.id, f.name),
-                }
+                let unit_ok = match (f.kind.starts_with("amount"), f.unit) {
+                    (true, Some(u)) => UNITS.contains(&u),
+                    (amount, unit) => !amount && unit.is_none(),
+                };
+                assert!(unit_ok, "{}.{}: an amount carries a known unit and nothing else carries one ({:?})", c.id, f.name, f.unit);
             }
         }
         for a in ADAPTERS {
             let c = capability(a.capability).unwrap_or_else(|| panic!("{} adapts the undeclared capability {}", a.kernel, a.capability));
-            let j = judge(c, a, &catalogue());
+            let j = judge(c, a, &catalogue(), derived_contracts());
             assert_eq!(j["rejected"], json!([]), "{} for {}", a.kernel, a.capability);
+            assert_eq!(j["contract"]["commit"], catalogue().commit, "{}: checked against the derived contract of the catalogue's commit", a.kernel);
         }
     }
 
@@ -1417,7 +1653,10 @@ mod tests {
     fn on_the_real_catalogue_portfolio_is_knapsack_dp_and_rail_pricing_is_track_planning() {
         let cat = catalogue();
         assert_eq!(cat.kernels.len(), 53);
-        for (cap, kernel, shape) in [("portfolio-within-budget", "knapsack-dp", "opaque"), ("rail-line-price", "track-planning", "verified")] {
+        // Every shape is verified now: knapsack-dp's catalogue input is prose, but its derived
+        // contract declares weights, values and capacity (I0228).
+        for (cap, kernel, shape) in [("portfolio-within-budget", "knapsack-dp", "verified"), ("rail-line-price", "track-planning", "verified"),
+                                     ("routes-by-return", "transport-investment", "verified")] {
             let m = match_capability(cap, &cat, ADAPTERS);
             assert_eq!(m.chosen.as_deref(), Some(kernel), "{cap}: {:?}", m.refusal);
             let d = &m.decision;
@@ -1464,18 +1703,43 @@ mod tests {
         let m = match_capability("portfolio-within-budget", &cat, ADAPTERS);
         assert_eq!(code(&m), "no_match");
         assert_eq!(m.decision["candidates"][0]["rejected"][0]["code"], "engine_mismatch");
-        let cat = synthetic(|l| l.iter_mut().filter(|k| k["id"] == "track-planning").for_each(|k| k["input"] = json!("{map?: data, from: {x, y}, to: {x, y}}")));
+        // Against the derived contract of the catalogue's commit: a key it does not declare.
+        let renamed = Adapter { inputs: &[("from", "from", ""), ("to", "to", ""), ("map", "map", ""), ("prices", "price_table", "")], ..ADAPTERS[1] };
+        let m = match_capability("rail-line-price", &catalogue(), &[renamed]);
+        assert_eq!(code(&m), "no_match");
+        assert_eq!(m.decision["candidates"][0]["rejected"][0]["code"], "input_shape_drift");
+        assert_eq!(m.decision["candidates"][0]["rejected"][0]["path"], "input.price_table");
+        // An output key the contract does not answer, and a key whose derived type contradicts the requirement.
+        let worth = Adapter { outputs: &[("chosen", "result.items"), ("total_value", "result.worth")], ..ADAPTERS[0] };
+        let m = match_capability("portfolio-within-budget", &catalogue(), &[worth]);
+        assert_eq!(m.decision["candidates"][0]["rejected"][0]["code"], "output_shape_drift");
+        assert_eq!(m.decision["candidates"][0]["rejected"][0]["path"], "output.worth");
+        let swapped = Adapter { inputs: &[("costs", "capacity", ""), ("values", "values", ""), ("budget", "weights", "")], outputs: &[("chosen", "result.best"), ("total_value", "result.items")], ..ADAPTERS[0] };
+        let m = match_capability("portfolio-within-budget", &catalogue(), &[swapped]);
+        let paths: Vec<&str> = m.decision["candidates"][0]["rejected"].as_array().unwrap().iter().map(|r| { assert_eq!(r["code"], "type_mismatch"); r["path"].as_str().unwrap() }).collect();
+        assert_eq!(paths, ["input.capacity", "input.weights", "output.best", "output.items"]);
+        assert!(validate_match(&m.decision).is_ok());
+        // Without a derived contract of the catalogue's commit, the catalogue's own input shape speaks
+        // for the keys, and the engine the derived contract states is still expected.
+        let other = "0123456789abcdef0123456789abcdef01234567";
+        let cat = synthetic_at(other, |l| l.iter_mut().filter(|k| k["id"] == "track-planning").for_each(|k| k["input"] = json!("{map?: data, from: {x, y}, to: {x, y}}")));
         let m = match_capability("rail-line-price", &cat, ADAPTERS);
         assert_eq!(code(&m), "no_match");
         assert_eq!(m.decision["candidates"][0]["rejected"][0]["code"], "input_shape_drift");
         assert_eq!(m.decision["candidates"][0]["rejected"][0]["path"], "input.prices");
+        assert_eq!(m.decision["candidates"][0]["contract"], Value::Null);
+        let cat = synthetic_at(other, |l| l.iter_mut().filter(|k| k["id"] == "knapsack-dp").for_each(|k| k["engine"] = json!("numeric")));
+        assert_eq!(match_capability("portfolio-within-budget", &cat, ADAPTERS).decision["candidates"][0]["rejected"][0]["code"], "engine_mismatch");
+        let m = match_capability("portfolio-within-budget", &synthetic_at(other, |_| {}), ADAPTERS);
+        assert_eq!((m.chosen.as_deref(), &m.decision["candidates"][0]["shape"]), (Some("knapsack-dp"), &json!("opaque")), "the catalogue's prose shape is opaque");
         // An adapter that leaves a requirement field unmapped, or maps one the requirement lacks.
         let short = Adapter { outputs: &[("chosen", "result.items")], ..ADAPTERS[0] };
         let m = match_capability("portfolio-within-budget", &catalogue(), &[short]);
         assert_eq!(code(&m), "no_match");
         assert_eq!(m.decision["candidates"][0]["rejected"][0]["code"], "unmapped_field");
         let extra = Adapter { outputs: &[("chosen", "result.items"), ("total_value", "result.best"), ("weight", "result.weight")], ..ADAPTERS[0] };
-        assert_eq!(match_capability("portfolio-within-budget", &catalogue(), &[extra]).decision["candidates"][0]["rejected"][0]["code"], "unknown_field");
+        let codes: Vec<Value> = match_capability("portfolio-within-budget", &catalogue(), &[extra]).decision["candidates"][0]["rejected"].as_array().unwrap().iter().map(|r| r["code"].clone()).collect();
+        assert_eq!(codes, [json!("output_shape_drift"), json!("unknown_field")], "result.weight is no key of the derived output, and weight no field of the requirement");
     }
 
     #[test]
@@ -1494,21 +1758,23 @@ mod tests {
             l.push(json!({"id": "knapsack-shaped", "engine": "grid", "input": "{weights: number[], values: number[], capacity}"}));
         });
         let twin = Adapter { kernel: "knapsack-twin", ..ADAPTERS[0] };
-        // Both exact, both opaque: a tie, refused rather than broken by name.
-        let m = match_capability("portfolio-within-budget", &cat, &[ADAPTERS[0], twin]);
+        let shaped = Adapter { kernel: "knapsack-shaped", ..ADAPTERS[0] };
+        // Both exact, both verified (knapsack-dp by its derived contract, knapsack-shaped by its
+        // catalogue shape): a tie, refused rather than broken by name.
+        let m = match_capability("portfolio-within-budget", &cat, &[ADAPTERS[0], shaped]);
         assert_eq!(code(&m), "ambiguous_capability");
         assert!(validate_match(&m.decision).is_ok());
         // Exact beats heuristic, whatever the order.
-        let greedy = Adapter { exact: false, ..twin };
+        let greedy = Adapter { exact: false, ..shaped };
         for set in [[ADAPTERS[0], greedy], [greedy, ADAPTERS[0]]] {
             let m = match_capability("portfolio-within-budget", &cat, &set);
             assert_eq!(m.chosen.as_deref(), Some("knapsack-dp"));
             assert!(m.decision["why"].as_str().unwrap().starts_with("ranked first of 2"));
         }
         // Among exact kernels, a verified shape beats an opaque one.
-        let shaped = Adapter { kernel: "knapsack-shaped", ..ADAPTERS[0] };
-        let m = match_capability("portfolio-within-budget", &cat, &[ADAPTERS[0], shaped]);
-        assert_eq!(m.chosen.as_deref(), Some("knapsack-shaped"));
+        let m = match_capability("portfolio-within-budget", &cat, &[twin, ADAPTERS[0]]);
+        assert_eq!(m.chosen.as_deref(), Some("knapsack-dp"));
+        assert_eq!(m.decision["candidates"][0]["shape"], "opaque");
         assert_eq!(m.decision["candidates"][1]["shape"], "verified");
     }
 
@@ -1524,6 +1790,29 @@ mod tests {
         let mut d = m.decision.clone();
         d["schema"] = json!("capability-match/v2");
         assert_eq!(validate_match(&d).unwrap_err()[0].code, "unknown_schema");
+    }
+
+    #[test]
+    fn the_derived_contracts_are_of_the_catalogues_commit_and_type_what_the_adapters_map() {
+        let d = derived_contracts();
+        assert_eq!(d["schema"], "algoglyph-derived-contracts/v1");
+        assert_eq!(d["source"]["commit"], json!(catalogue().commit), "regenerate the contracts with the catalogue ({DERIVED_CONTRACTS_PATH})");
+        let ids: Vec<&str> = d["contracts"].as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).collect();
+        assert_eq!(ids.len(), catalogue().kernels.len(), "one contract per catalogue kernel");
+        let (k, same) = contract_of(d, "knapsack-dp", &catalogue().commit).unwrap();
+        assert!(same);
+        assert_eq!((k["input"]["properties"]["capacity"]["type"].as_str(), k["output"]["required"].clone()), (Some("integer"), json!(["best", "items"])));
+        assert!(contract_of(d, "knapsack-quantum", &catalogue().commit).is_none());
+        assert_eq!(contract_of(&Value::Null, "knapsack-dp", "x"), None);
+        // json_types reads type, enum values and anyOf members; kind_fits refuses only a stated contradiction.
+        assert_eq!(json_types(&json!({"type": ["number", "null"]})), ["number", "null"]);
+        assert_eq!(json_types(&json!({"enum": ["a", 1, true]})), ["string", "number", "other"]);
+        assert_eq!(json_types(&json!({"anyOf": [{"type": "array"}, {"enum": ["flat"]}]})), ["array", "string"]);
+        assert!(kind_fits("status", &json!({"enum": ["found", "budget"]})));
+        assert!(kind_fits("tile", &json!({"type": "object"})) && !kind_fits("resource", &json!({"type": "array"})));
+        assert!(kind_fits("amount", &json!({})), "a schema without a type cannot contradict");
+        assert!(!kind_fits("index[]", &json!({"type": "array", "items": {"type": "string"}})));
+        assert!(kind_fits("amount[]", &json!({"type": "array", "items": {"type": "integer"}})));
     }
 
     #[test]
@@ -1578,6 +1867,23 @@ mod tests {
         assert_eq!(graph_number(&json!(null)), None);
     }
 
+    /// I0227: the discovered catalogue carries AlgoGlyph's Rust kernels after the runner's, each
+    /// with engine native-rust (src/algoglyph_native.rs). Such an entry is a catalogue kernel like
+    /// any other, and without an adapter it is considered and never chosen.
+    #[test]
+    fn a_native_rust_entry_is_discovered_and_never_chosen_without_an_adapter() {
+        let native = json!({"id": "bubble-sort", "engine": "native-rust", "input": "{keys: integer[] (32-bit, at most 1048576), seed?: integer, max_steps?: integer}",
+                            "kind": "comparison", "stable": "stable", "in_place": true, "crate": "algoglyph-kernels 0.1.0", "source": "0123456789abcdef"});
+        let cat = synthetic(|l| l.push(native));
+        assert_eq!(cat.engine("bubble-sort"), Some("native-rust"));
+        assert_eq!(cat.kernel("bubble-sort").unwrap().input.as_deref(), Some("{keys: integer[] (32-bit, at most 1048576), seed?: integer, max_steps?: integer}"));
+        for c in CAPABILITIES {
+            let m = match_capability(c.id, &cat, ADAPTERS);
+            assert_ne!(m.chosen.as_deref(), Some("bubble-sort"), "{}", c.id);
+            assert!(m.decision["unadapted"].as_array().unwrap().contains(&json!("bubble-sort")), "{}", c.id);
+        }
+    }
+
     #[test]
     fn digests_ignore_key_order() {
         assert_eq!(digest(&json!({"b": 1, "a": [1, {"d": 2, "c": 3}]})), digest(&json!({"a": [1, {"c": 3, "d": 2}], "b": 1})));
@@ -1595,4 +1901,85 @@ mod tests {
         assert_eq!(contract["$defs"]["battlebrainDecision"], schema("decision").unwrap(), "decision-contract.schema.json $defs.battlebrainDecision differs from `battlebrain schema decision`");
         assert_eq!(contract["$defs"]["decisionDirective"]["properties"]["decision"]["$ref"], "#/$defs/battlebrainDecision");
     }
+
+    /// The refusals (code, path) of the valid fixture `name` after `edit` changed its value.
+    fn after(name: &str, edit: impl FnOnce(&mut Value)) -> Vec<(&'static str, String)> {
+        let mut f = fixtures("valid").into_iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("no fixture {name}")).1;
+        edit(&mut f["value"]);
+        check(name, &f).err().unwrap_or_default().into_iter().map(|r| (r.code, r.path)).collect()
+    }
+
+    fn names(refusals: &[(&'static str, String)], code: &str, path: &str) -> bool {
+        refusals.iter().any(|(c, p)| *c == code && p == path)
+    }
+
+    /// An edit of a fixture, boxed so a table can hold one per case.
+    fn edit(f: impl FnOnce(&mut Value) + 'static) -> Box<dyn FnOnce(&mut Value)> {
+        Box::new(f)
+    }
+
+    fn remove(v: &mut Value, pointer: &str) {
+        let (parent, key) = pointer.rsplit_once('/').unwrap();
+        v.pointer_mut(parent).and_then(Value::as_object_mut).unwrap().remove(key);
+    }
+
+    #[test]
+    fn every_field_a_record_checks_is_refused_by_its_path() {
+        let bb = format!("bb:{}", "a".repeat(64));
+        let cases: Vec<(&str, Box<dyn FnOnce(&mut Value)>, &str, &str)> = vec![
+            ("candidate-freight-line.json", edit(|v| v["body"]["estimate"]["cost"]["value"] = json!("x")), "invalid_field", "body.estimate.cost.value"),
+            ("candidate-freight-line.json", edit(|v| remove(v, "/body/estimate/cost")), "missing_field", "body.estimate.cost"),
+            ("candidate-freight-line.json", edit(|v| v["body"]["invocations"] = json!(["x"])), "invalid_field", "body.invocations"),
+            ("decision.json", edit(|v| remove(v, "/schema")), "missing_field", "schema"),
+            ("decision.json", edit(|v| remove(v, "/producer/id")), "missing_field", "producer.id"),
+            ("decision.json", edit(|v| v["id"] = json!("x")), "invalid_field", "id"),
+            ("decision.json", edit(|v| v["supersedes"] = json!("x")), "invalid_field", "supersedes"),
+            ("decision.json", edit(|v| v["derived_from"] = json!(["x"])), "invalid_field", "derived_from"),
+            ("decision.json", edit(|v| v["body"]["rejected"] = json!([{"candidate": "x"}])), "invalid_field", "body.rejected.0"),
+            ("decision.json", edit(|v| remove(v, "/body/rejected")), "missing_field", "body.rejected"),
+            ("decision.json", edit(|v| remove(v, "/body/snapshot")), "missing_field", "body.snapshot"),
+            ("snapshot.json", edit(|v| v["body"]["sources"] = json!([{"uri": ""}])), "invalid_field", "body.sources.0"),
+            ("snapshot.json", edit(|v| remove(v, "/body/sources")), "missing_field", "body.sources"),
+            ("snapshot.json", edit(|v| v["body"]["window"] = json!({"tick_from": 5, "tick_to": 1, "coherent": false})), "invalid_field", "body.window"),
+            ("inference.json", edit(|v| v["body"]["confidence"] = json!(2.0)), "invalid_field", "body.confidence"),
+            ("inference-capability-match.json", edit(|v| remove(v, "/body/params/schema")), "missing_field", "body.params.schema"),
+            ("inference-capability-match.json", edit(|v| v["body"]["params"]["candidates"] = json!([{"kernel": ""}])), "invalid_field", "body.params.candidates.0"),
+            ("inference-capability-match.json", edit(|v| { v["body"]["params"]["chosen"] = Value::Null; v["body"]["params"]["refusal"] = json!({"code": "nope"}); }),
+             "invalid_field", "body.params.refusal.code"),
+            ("invocation-knapsack.json", edit(|v| v["kernel"]["engine"] = json!("numeric")), "invalid_field", "kernel.engine"),
+            ("invocation-knapsack.json", edit(|v| remove(v, "/kernel/id")), "missing_field", "kernel.id"),
+            ("invocation-knapsack.json", edit(|v| remove(v, "/catalogue/digest")), "missing_field", "catalogue.digest"),
+            ("invocation-knapsack.json", edit(|v| v["catalogue"]["commit"] = json!("0".repeat(40))), "stale_catalogue", "catalogue.commit"),
+            ("invocation-knapsack.json", edit(|v| remove(v, "/input/units")), "missing_field", "input.units"),
+            ("invocation-knapsack.json", edit(|v| v["status"] = json!("weird")), "invalid_field", "status"),
+        ];
+        for (name, edit, code, path) in cases {
+            let got = after(name, edit);
+            assert!(names(&got, code, path), "{name}: expected {code} at {path}, got {got:?}");
+        }
+        // Without a schema, an envelope or a block is refused before anything else is read.
+        let value = |name: &str| fixtures("valid").into_iter().find(|(n, _)| n == name).unwrap().1["value"].clone();
+        let (mut inv, mut block) = (value("invocation-knapsack.json"), value("decision-block.json"));
+        remove(&mut inv, "/schema");
+        remove(&mut block, "/schema");
+        assert_eq!(validate_invocation(&inv, &catalogue()).unwrap_err()[0].code, "missing_field");
+        assert_eq!(validate_decision_block(&block).unwrap_err()[0].code, "missing_field");
+        // A record may supersede another one; only the id it no longer matches is refused.
+        let got = after("decision.json", |v| v["supersedes"] = json!(bb));
+        assert_eq!(got, vec![("id_mismatch", "id".to_string())]);
+    }
+
+    #[test]
+    fn a_track_plan_without_a_piece_does_not_price_a_line() {
+        let e = domain_check("track-planning", &json!({}), &json!({"result": {"status": "found", "cost": 1.0, "pieces": []}})).unwrap_err();
+        assert_eq!((e.code, e.path.as_str()), ("invalid_output", "result.pieces"));
+    }
+
+    #[test]
+    fn a_field_is_its_declaration_and_an_unknown_schema_name_has_none() {
+        let f = field("money", "amount", Some("money"), "doc");
+        assert_eq!((f.name, f.kind, f.unit, f.doc), ("money", "amount", Some("money"), "doc"));
+        assert!(schema("nope").is_none());
+    }
+
 }

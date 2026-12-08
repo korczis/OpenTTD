@@ -70,13 +70,29 @@ function PrismaticAI::NextAutopilotAirPair(b) {
 	return best;
 }
 
-/* The best untried pair of `list` ([town, population]) by min(population) x distance. */
+/* The best untried pair of `list` ([town, population]) by min(population) x distance. With
+ * `reuse` and air_add_full on (fleet.nut AirAddFull), a town with an airport of ours is a hub end
+ * only while the planes flying from that airport are that full: a new route from a hub otherwise
+ * adds a plane that shares the hub's passengers with every route already there (the co-play mesh
+ * of 35 routes between 9 airports, fleet.nut). */
 function PrismaticAI::BestAirPair(list, b, reuse) {
 	local best = null, best_score = 0;
+	local drained = {};
+	local full = reuse ? PrismaticAI.AirAddFull() : 0;
+	if (full > 0) {
+		foreach (e in list) {
+			local port = this.air_towns.rawin(e[0]) ? PrismaticAI.OurAirportIn(e[0]) : null;
+			if (port == null) continue;
+			local pct = PrismaticAI.AirLoadPercent(AIVehicleList_Station(AIStation.GetStationID(port)));
+			if (pct >= 0 && pct < full) drained[e[0]] <- true;
+		}
+	}
 	for (local i = 0; i < list.len(); i++) {
 		if (!reuse && this.air_towns.rawin(list[i][0])) continue;
+		if (drained.rawin(list[i][0])) continue;
 		for (local j = i + 1; j < list.len(); j++) {
 			if (!reuse && this.air_towns.rawin(list[j][0])) continue;
+			if (drained.rawin(list[j][0])) continue;
 			local key = list[i][0] + "-" + list[j][0];
 			if (this.air_tried.rawin(key)) continue;
 			local dist = AIMap.DistanceManhattan(AITown.GetLocation(list[i][0]), AITown.GetLocation(list[j][0]));
@@ -86,6 +102,41 @@ function PrismaticAI::BestAirPair(list, b, reuse) {
 		}
 	}
 	return best;
+}
+
+/* Whether every air route we fly has planes a year old and they earned, last year, at least their
+ * price / invest_ppv_div a plane (setting air_yield_routes, autopilot.nut AutopilotAir). A fixed
+ * air_routes_max held the bot at two routes while its bank rose to 0.46-1.44M by 1956 and
+ * AAAHogEx flew 32-39 planes from many airports at about 22k a plane (headless matches of
+ * 2026-11-22, live settings, seeds 15805, 2927, 31337, 4242); our first routes earned 20-23k a
+ * plane at five planes each. A route is proven before the next is built (or, with money idle,
+ * the routes proven so far vouch for it), so a map where flying does not pay stops at
+ * air_routes_max. */
+function PrismaticAI::AirRoutesPay(b) {
+	local routes = {};
+	foreach (v, _ in AIVehicleList()) {
+		if (AIVehicle.GetVehicleType(v) != AIVehicle.VT_AIR || this.selling.rawin(v)) continue;
+		local k = PrismaticAI.RouteKey(v);
+		if (!routes.rawin(k)) routes[k] <- {judged = 0, profit = 0, price = 0};
+		if (AIVehicle.GetAge(v) < 365) continue;
+		local r = routes[k];
+		r.judged++;
+		r.profit += AIVehicle.GetProfitLastYear(v);
+		r.price += AIEngine.GetPrice(AIVehicle.GetEngineType(v));
+	}
+	local proven = 0;
+	foreach (k, r in routes) {
+		/* A route with no plane a year old yet waits for its proof, unless money is idle (b.rich,
+		 * rich.nut): then the routes already proven vouch for the next one. With a year per route
+		 * the bot still held 1.39M in the bank in 1956 on seed 31337. */
+		if (r.judged == 0) {
+			if (!b.rich) return false;
+			continue;
+		}
+		if (r.profit * max(1, b.invest_ppv_div) < r.price) return false;
+		proven++;
+	}
+	return proven > 0;
 }
 
 /* One autopilot air route per call, while fewer than `air_routes_max` exist and the money is
@@ -100,6 +151,9 @@ function PrismaticAI::AutopilotAir(b) {
 	 * OpenTTD seed 930967890 (fleet 79, value ~ its cash), while AAAHogEx grew to 434 vehicles. */
 	local routes_max = b.air_routes_max;
 	if (b.air_grow_money > 0) routes_max += max(0, money - b.cash_reserve) / b.air_grow_money;
+	/* Air routes that pay fund the next one (air_yield_routes, AirRoutesPay). */
+	local yield_routes = max(0, AIController.GetSetting("air_yield_routes"));
+	if (this.auto_air >= routes_max && this.auto_air < b.air_routes_max + yield_routes && this.AirRoutesPay(b)) routes_max = this.auto_air + 1;
 	if (!b.grows || this.auto_air >= routes_max || this.air_failed >= AUTOPILOT_AIR_MAX_FAILS) return false;
 	local headroom = AICompany.GetMaxLoanAmount() - AICompany.GetLoanAmount();
 	/* The real price of the route: two airports, the planes, and a margin for levelling. Without
@@ -111,10 +165,11 @@ function PrismaticAI::AutopilotAir(b) {
 	if (plane == -1) return false;
 	local need = max(AUTOPILOT_AIR_BUDGET, 2 * AIAirport.GetPrice(type) + b.air_planes * AIEngine.GetPrice(plane) +
 		2 * AIR_LEVEL_MAX + b.cash_reserve);
-	if (money + headroom < need) return false;
+	if (money + headroom < need) { PrismaticAI.Funnel("air", "short"); return false; }
 	local pair = this.NextAutopilotAirPair(b);
-	if (pair == null) return false;
+	if (pair == null) { PrismaticAI.Funnel("air", "no_pair"); return false; }
 	this.air_tried[pair[2]] <- true;
+	PrismaticAI.Funnel("air", "tried");
 	AILog.Info("PrismaticAI: autopilot air " + (this.auto_air + 1) + "/" + routes_max + ": " +
 		AITown.GetName(pair[0]) + " - " + AITown.GetName(pair[1]) + ", " + pair[3] + " tiles");
 	local loan_before = AICompany.GetLoanAmount();
@@ -124,6 +179,7 @@ function PrismaticAI::AutopilotAir(b) {
 		this.air_towns[pair[1]] <- true;
 		this.auto_air++;
 		this.routes++;
+		PrismaticAI.Funnel("air", "built");
 		return true;
 	}
 	AICompany.SetLoanAmount(loan_before);

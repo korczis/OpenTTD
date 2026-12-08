@@ -44,10 +44,11 @@ and OpenMSX for sound and music), and `PrismaticAI` in `~/Documents/OpenTTD/ai/`
 |---|---|
 | Stat cards, companies, decisions | `openttd://game/state`, `openttd://companies`, `openttd://decisions`, every second |
 | Pause / Resume | `openttd.game.set_pause` through the approval flow; pending approvals get an Approve button |
-| Auto-approve (full auto) | the operator's switch: the panel approves its own pending decisions, never an owner-only one; off by default, and switching it on needs the owner secret (see [Approval is bound to the owner](#approval-is-bound-to-the-owner)) |
+| Auto-approve (full auto) | the operator's switch: the panel approves the pending decisions it submitted itself (never another MCP client's), never an owner-only one; off by default, and switching it on needs the owner secret (see [Approval is bound to the owner](#approval-is-bound-to-the-owner)) |
 | MCP catalogue | `resources/list` and `tools/list`; click a resource to read it |
 | Scripts (`/scripts`, `/scripts/<name>`) | The Rhai library as a workspace: every script with its header comment, imports and importers; an editor with Rhai highlighting, line numbers, an outline and a live parse check; Save (only text that parses), Run once (streamed), and Start/Stop as a service whose log streams and which reloads within a second when its file or a library it imports changes ([`research/rail-steward.md`](rail-steward.md), `src/panel_scripts.rs`) |
 | Towns (`/towns`) | The [town-authority model](mechanisms/town-authority.md) derived from the engine sources (likes and dislikes, gates with removal thresholds by tolerance, town actions, links, relations, each rule with its source `path:line`) and, with a game connected, the live towns with one company's rating, band and `town_lib.rhai` advice; a company selector kept in the address (`src/panel_town.rs`, `tools/research/mcp-towns-check`) |
+| Benchmarks (`/bench`, `/bench/<group>/<name>`) | The Rust benchmark records of `research/results/bench-*.json` (`rust-bench/v1`): the newest record's regressions as a banner, its rev linked to its commit, host and toolchain, every bench in a table filtered by group and text and sorted by any column, each bench's median across the records, and a page per bench with its history and min-max band; every filter, sort, record and maximized chart in the address ([below](#rust-benchmarks-records-history-regressions), `src/panel_bench.rs`, `tools/research/mcp-bench-check`) |
 | Developer console (`~`) | OpenTTD console commands, `/mcp <method> [json]`, `/read <uri>`, `/pause`, `/resume`, `/approve <id>`, `/auto on/off`, `/rhai <script>` (every line streamed as the script prints it), `/tail [kinds]` and `/untail` (the live event feed). Output is highlighted by content: errors, warnings, passes, events, debug lines, and JSON pretty-printed with coloured keys and values |
 
 Loopback HTTP API, for any external controller (scripts, agents, Prismatic):
@@ -57,17 +58,27 @@ Loopback HTTP API, for any external controller (scripts, agents, Prismatic):
 | `GET /api/status` | | server and MCP up, pending approvals, auto-approve, events |
 | `GET /api/overview` | | state, companies, decisions |
 | `GET /api/catalogue` | | `initialize`, `resources/list`, `tools/list` |
+| `GET /api/bench[?id=<record>]` | | every benchmark record oldest first with `latest_id`, `count` and the `skipped` files with their reason, or one record |
 | `GET /api/resource?uri=<uri>` | | one resource's payload |
 | `POST /api/rpc` | `{"method", "params"}` | raw MCP JSON-RPC with the panel's token |
-| `POST /api/console` | `{"command"}` | one OpenTTD console line and its output |
+| `POST /api/console` | `{"command"}` | one OpenTTD console line and its output. A line that reads (`companies`, `setting <name>`, `prismatic_mcp status`) or chats (`say`, `echo`, `prismatic_mcp deny <id>`) is open to anyone; every other line changes the game and needs the owner secret or the stack's run token, else 401 `needs: owner_or_token` (`console_authority`) |
 | `POST /api/pause` | `{"pause": bool}` | the approval-gated pause |
-| `POST /api/approve` | `{"id"}` | the owner's approval, then the resubmission; 401 without the owner secret, 403 for an owner-only tool (the answer names `prismatic_mcp approve <id>`), 404 for an id the panel does not hold, 409 when the game server no longer holds it, 422 when the game rejected it |
+| `POST /api/approve` | `{"id"}` | the owner's approval; the game server carries it out at once and the answer is the decision it recorded (ADR 0038). 401 without the owner secret, 403 for an owner-only tool (the answer names `prismatic_mcp approve <id>`), 404 for an approval the server does not hold, 409 for one not pending, 422 when the game rejected it, 504 when no decision came |
+| `POST /api/deny` | `{"id"}` | withdraw a pending decision through the same core (`prismatic_mcp deny <id>`): it enacts nothing, so no owner secret is needed. 200 with the approval now `denied`, 404 for one the server does not hold, 409 for one not pending, 504 when the server did not mark it denied. The home page's Deny button calls it |
+| `GET /api/approvals` | | the game server's whole queue for the approvals list: every approval with its `matched_rule`, marked `owner_only` and `decidable`; the core's standing `rules` and `rules_supported` (false while the core keeps none) |
+| `POST /api/approve/many`, `POST /api/deny/many` | `{"ids": [..]}` | the owner decides the rows a person picked. With the approval-rules core: the ids the panel may not decide are answered here (403 owner-only, 404, 409), the rest go in ONE line `prismatic_mcp approve\|deny <id> ... --via panel --nonce <n>` and the core's result line names each (decided 200, refused 403, skipped 409). With an older core: one decision per id. One result per id, and how many went through. Owner secret, else 401 |
+| `POST /api/approvers` | `{"add": <client id>}`, `{"remove": "<key prefix>"}` or `{}` | the owner says who may approve from inside the game (`prismatic_mcp approvers ...`); owner secret, else 401; 422 when the game printed a refusal. `/api/console` refuses every `approvers` line |
+| `POST /api/approve/all`, `POST /api/deny/all` | `{"tool"?, "match"?}` | the core's own bulk lines over a tool glob and a JSON matcher: `prismatic_mcp approve all [<glob> [<matcher>]] --via panel`, `prismatic_mcp deny all [...]`. Owner secret; 501 while the core keeps no rules, 422 with the line it refused with |
+| `POST /api/rules` | `{"effect": "allow"\|"deny", "tool", "match"?, "persist"?}` | a standing rule, as Claude's always allow / always deny: `prismatic_mcp rule allow\|deny <glob> [<matcher>] [--persist] --via panel`; 200 with the rule as the core lists it, 400 for a bad glob or matcher (or an allow rule naming an owner-only tool), 422, 501, 504. Owner secret |
+| `POST /api/rules/remove` | `{"id"}` | `prismatic_mcp rule remove <id>`: 200 once the core no longer lists it, 404 for a rule it does not hold. Owner secret |
 | `POST /api/auto-approve` | `{"on": bool}` | `on: true` needs the owner secret (401 without it); `on: false` is open to anyone |
-| `POST /api/rhai` | `{"script"}` | a Rhai script's output |
+| `POST /api/owner/login` | `{"secret"}` | the owner signs this browser in: the secret (from its file, see [the owner secret](#approval-is-bound-to-the-owner)) sets the HttpOnly cookie `mcp_owner_<port>` and answers 204; a wrong one 401 after a delay, five within a minute 429 |
+| `POST /api/owner/logout` | | clears that cookie; 204 |
+| `POST /api/rhai` | `{"script"}` | a Rhai script's output; the script has its caller's authority and no more: the stack's run token for the owner or the stack, none otherwise (its console lines then read and chat only) |
 | `POST /api/rhai/stream` | `{"script"}` | the same, streamed line by line (SSE `out`, `err`, `exit`) |
 | `GET /api/scripts`, `GET /api/script?name=` | | the library ($MCP_RHAI_PATH, else `tools/research/mcp-panel/rhai`), one script with its parse verdict |
 | `POST /api/script/check`, `POST /api/script/save` | `{"text"}`, `{"name", "text"}` | the parser's error with line and column; save only what parses (422 otherwise) |
-| `GET /api/services`, `POST /api/services/start`, `POST /api/services/stop`, `GET /api/services/log?name=&since=` | `{"name"}` | scripts running in the background, hot-reloaded on change, and their printed lines |
+| `GET /api/services`, `POST /api/services/start`, `POST /api/services/stop`, `GET /api/services/log?name=&since=` | `{"name"}` | scripts running in the background, hot-reloaded on change, started again after an error or a declared stall ([Who keeps what running](#who-keeps-what-running)), and their printed lines |
 | `GET /api/town/model` | | the town-authority model (`tools/research/town-model/town_model.json`, generated by `derive.py`) |
 | `GET /api/town/live?company=N` | | every live town (`openttd://towns`) with company N's rating, band and `town_lib.rhai` advice; tolerance from `difficulty.town_council_tolerance`, else lenient; an empty list and a `reason` without a game |
 | `GET /api/battle/contestants` | | the LAN battle's contestants as `tools/research/ai-battle/battle.json` declares them, read on every request, `settings` `""` for an AI's defaults; the live arena's lineup ([live-arena.md](live-arena.md)); 404 when the file is missing |
@@ -180,6 +191,7 @@ game. What no such check drives is treated as not built.
 | `tools/research/e2e-coverage --run --panel <url> --hub <url>` | Runs every declaring check against the live stack, each against the instance it covers, and fails if any fails or could not run |
 | `tools/research/mcp-pages-check <panel-url> [--hub <url>]` | `/ui`, `/tools`, a `/resource/` page, `/docs`, the hub's `/docs`: content, shell, no page error, no sideways scroll at 390 px |
 | `tools/research/mcp-scripts-check <panel-url>` | The Scripts page through its controls: highlighting, a typed parse error, a refused Save, a new script, a service and its hot reload, Run once |
+| `tools/research/mcp-bench-check <panel-url> [--shots DIR]` | `/bench` and a bench's page through their controls: the regression banner, the rev's commit link, group filter, sort and text filter in the address and restored by a reload, a bench's history chart, a record selected by its row, Maximize and Escape, a maximized deep link, a 404 for an unknown bench, no sideways scroll at 390 px. A panel with no record gets the empty state checked and the record flow reported NOT RUN |
 | `tools/research/real-game-check <panel-url>` | Whether a stack is ready for a real game against people ([`real-game.md`](real-game.md)) |
 
 The first run (2026-11-18) found two defects that every unit test had missed:
@@ -281,6 +293,38 @@ runs one duel at a time.
 `mcp-route-check` never posts `/api/duel`, because it starts something and needs no input.
 `mcp-overview-check` checks the pages in a browser: every run is charted, a bar leads to its run, and
 the run's chart follows the measure in the address.
+
+### Rust benchmarks: records, history, regressions
+
+`/bench` shows the Rust performance benchmark records the harness writes to
+`research/results/bench-*.json` (schema `rust-bench/v1`). `GET /api/bench` (`src/panel_bench.rs`)
+reads every one of them, checks each against the schema, and answers them oldest first by
+`generated_at`, with `latest_id` and `count`. A file that is not a valid record is not dropped
+silently: it is listed under `skipped` with its reason, and the page shows that list.
+`GET /api/bench?id=<record>` answers one record. `repo_url` is the repository's web page, derived
+from its `origin` remote (null for a remote off GitHub); a rev links to its commit there, and is
+plain text without one. The route is a row of the panel's table, so
+OpenAPI, Swagger UI, the hub and Rhai derive it. `MCP_BENCH_DIR` points the panel at another
+directory; the browser check uses it for the fixtures in `tools/research/mcp-panel/test/fixtures/bench`.
+
+The page shows the newest record, or the one `?rec=` names:
+
+- a red banner with every regression its `baseline` lists, each linked to its bench;
+- the rev, linked to its GitHub commit, with the host, the toolchain, the profile, the crate and the
+  baseline record; a dirty tree is a warning, because its numbers are not of that commit alone;
+- a table of every bench: median in its own unit (ns, µs, ms, s), ± stddev, samples, and the change
+  against the newest earlier record of the same host and crate (another machine's numbers are no
+  change of this one's). The group, a text filter and the sorted column are in the address
+  (`group`, `q`, `sort`);
+- every listed bench's median across the records as a multiple of its first, so a bench of
+  nanoseconds and one of milliseconds share an axis. A line leads to its bench.
+
+`/bench/<group>/<name>` is one bench across every record that measured it. Its title comes from
+the records. It shows the median with the band from min to max, a red triangle on every record
+whose baseline names it a regression, a row per record (rev linked, a dirty tree marked), the
+selected record's provenance, and the other benches of its group. A click on a point or a row
+selects that record (`rec`). Both charts go through the one door and maximize (`max`, Escape
+restores). An unknown bench answers 404.
 
 ### A page per tool and resource
 
@@ -484,8 +528,10 @@ after an hour is closed as `expired`, never as applied. Each settled step says h
 given (`approved_by`): `{channel: "api", declared, owner_secret: true}` for `POST /api/approve`
 (the owner secret was checked; `by` names the approver the caller declares, and nothing checks the
 name), `{channel:
-"auto-approve"}` for the panel's switch, where no person approved, or `{channel: "outside the
-panel"}` for one approved elsewhere, as in the game's console.
+"auto-approve"}` for the panel's switch, where no person approved, or, for one approved
+elsewhere, the channel the game server recorded in the decision's `approved_via` (`{channel:
+"console"}`, `{channel: "chat client 3 company 0 key ... (registered approver)"}`), and
+`{channel: "outside the panel"}` from a server that does not record it.
 
 With `$MAJORDOMUS_URL` (this checkout's Majordomus server, loopback) and `$MAJORDOMUS_SESSION` set,
 the panel also mirrors each `plan.directive` as a typed `decision` record of the Majordomus mesh and
@@ -501,7 +547,11 @@ the panel's mirror above, and the Rhai scripts and services that call `mesh_reco
 json --repo <checkout>` names for the checkout `mcp-e2e` runs from. `$MAJORDOMUS_SESSION` is
 `task-<id>` of the task `majordomus context --json` reports active there: `majordomus start` claims
 the task's scope under that mesh session, on that server. Majordomus admits a write only inside the
-writing session's live claims. Without a server or an active task, the variable stays unset and
+writing session's live claims. A record whose scope lies outside them (replan's names
+`PrismaticAI/info.nut`, which the launching task seldom claims) is refused `out_of_scope` once:
+the client then claims that scope for the session in advisory mode (`POST /api/v1/mesh/claims`,
+overlaps reported, never refused) and writes once more. A second refusal, a refused claim, or a
+record with no scope reaches the script as it came (prismatic-majordomus I4740). Without a server or an active task, the variable stays unset and
 `mcp-e2e` prints `mesh records off:` with the reason. The Rhai scripts then answer `mesh:
 configuration: ...` as before. A value the caller sets wins. An empty value keeps the stack off the
 mesh. `tools/research/mcp-e2e --env` prints the three variables a run would get
@@ -631,7 +681,8 @@ absent.
   a set saved by an earlier run, such as NoirGFX, cannot take over); `--gfx NAME` picks another.
 - `rhai/rail_monitor.rhai` watches the bot's railway (lost, crashed, broken-down and stopped
   trains, lines without a train, the bot's rail warnings) and posts it to the Majordomus board as
-  `openttd:<instance>:rail`; `rhai/rail_steward.rhai` closes lines that lose money, lengthens and adds
+  `openttd:<instance>:rail`, and reacts to the game's advice news ("News in the owner's window,
+  both ways" below); `rhai/rail_steward.rhai` closes lines that lose money, lengthens and adds
   trains where cargo waits (AlgoGlyph knapsack-dp over the spare money) and hands faster locomotives
   to autoreplace. Both run from the Scripts page as services: [`research/rail-steward.md`](rail-steward.md).
 - `rhai/narrator.rhai` follows the event feed and reports in the running game, as chat from the
@@ -640,8 +691,11 @@ absent.
   company's trains, road vehicles, aircraft and ships, value and money. Only the owner's company
   is the owner's bot: `ai.log` lines (and their newspapers) of other companies, other PrismaticAI
   instances in an arena included, are not relayed. The company is `$NARRATOR_COMPANY` when set,
-  else the first running company of the panel's AI (`/api/status` `ai`, `/api/bots` `running`),
-  the one `mcp-e2e --coplay` joins. When it starts and at every game quarter it also says how many
+  else `ttd::owner_company()` (`rhai/ttd.rhai`), the one source the watchdog and the build audit
+  ask too: `$OWNER_COMPANY` when set, else the company a registered approver plays now
+  (`openttd://approvals` `data.approver_companies`, research/coplay.md), else the first running
+  company of the panel's AI (`/api/status` `ai`, `/api/bots` `running`), the one
+  `mcp-e2e --coplay` joins. When it starts and at every game quarter it also says how many
   of the bot's requests wait for an Approve in the panel (`/api/status` `pending` for that
   company) and when the oldest was made: an approval-gated plan (for example `replan.rhai`'s
   settings) otherwise waits unseen while auto-approve is off. Run it beside the
@@ -711,10 +765,20 @@ reads the new value back, and then offers an undo, which is the reverse change a
 route), `max_routes` (towns served) and `cash_reserve` (money kept) again at every heartbeat. Its
 log lines reach the event feed as `ai.log`, because the panel runs the server with `-d script=4`.
 
-Planned, not yet in the game (C++ side, branch `research/mcp-full-auto`): `openttd.ai.*` tools,
-client mode (a network client's MCP server posts commands as that client's company, for network
-games), and operator-token approval over MCP. A policy that approves on its own is auto-approve,
-and that is the owner's call (knowledge `auto-approve-is-the-owners-switch`).
+In the game on master (C++ side, `src/prismatic_mcp/`): the `openttd.ai.*` tools
+(`prismatic_mcp_ai.cpp`; `openttd.ai.list` reads, the others are approval-gated, see
+[`prismatic-mcp/08-tool-catalog.md`](prismatic-mcp/08-tool-catalog.md)) and client mode (a network
+client's MCP server posts commands only as that client's company and refuses a server-only command
+before sending it: `ClientMayPost` in `prismatic_mcp_server.cpp`). `openttd://mcp/status` says which
+of them a running build has (`capabilities`,
+[`prismatic-mcp/07-resource-catalog.md`](prismatic-mcp/07-resource-catalog.md)). No MCP method
+approves: the owner approves in the game's console, or in the panel with the owner secret
+([Approval is bound to the owner](#approval-is-bound-to-the-owner)). Approving from every channel
+through one core on the game server is
+[ADR 0038](../.ai/repo/adrs/0038-one-approval-core-plans-not-settings-every-channel-an-adapter.md), its
+slices landing through their own PRs (slice 2 on branch `fix/approval-core`). A policy that approves
+on its own is auto-approve, and that is the owner's call (knowledge
+`auto-approve-is-the-owners-switch`).
 
 ## Rhai (`tools/research/mcp-rhai`)
 
@@ -730,12 +794,59 @@ and that is the owner's call (knowledge `auto-approve-is-the-owners-switch`).
   command in `list_cmds` (`con_companies()`, `con_newgame("42")`; `list_cmds` counts them), and one per operation
   of the panel's OpenAPI document (`api_<operationId>`: `api_bots()`, `api_botStart(#{...})`,
   `api_tool_openttd_game_set_pause(#{pause: true})`). A tool, console command or panel route added
-  to the game is a Rhai function the next time a script starts.
+  to the game is a Rhai function the next time a script starts. While the panel's game runs
+  (`/api/status` `server_running`) but does not list its tools or commands yet, as for a service
+  started right after the panel came up, the derivation asks again every 2 s for up to
+  `$PRISMATIC_RHAI_DERIVE_WAIT_S` (default 60) and says on stderr when the script starts without
+  them; with no game it does not wait.
+- `ttd::owner_company()` is the owner's company every service asks (watchdog, build audit,
+  narrator): `$OWNER_COMPANY`, else where a registered approver plays, else the panel's AI.
 - `import "ttd" as ttd;` loads `tools/research/mcp-panel/rhai/ttd.rhai` (`MCP_RHAI_PATH` overrides),
   the high-level commands: `state`, `companies`, `wait_running`, `new_game`, `start_ai`,
   `set_pause` (waits for the operator's approval, never approves itself), `report`, `watch`.
 - `rhai/demo.rhai` is the end-to-end demo: new world, PrismaticAI plays, watched through MCP,
   paused and resumed through the approval flow, final report.
+
+### Who keeps what running
+
+There is no single watchdog process. Two supervisors exist, and each restarts processes or
+scripts. Neither acts in the game: what a restarted script does there still goes through the
+game's commands and their approval (rule `game-state-mutates-only-through-commands`).
+
+- **`mcp-e2e` supervises its own children** with a shell loop each: the GUI or windowless client,
+  the director, the narrator, `steward.rhai` and the ask relay. Whichever exits while the panel
+  runs is started again after 3 s, without a limit. A child that hangs without exiting is not
+  noticed.
+- **The panel supervises its services** (`src/panel_scripts.rs` `supervise`) on the watcher
+  thread that also hot-reloads them, once a second. A service that ends with an error (a
+  non-zero exit, or none) is started again on its file's current text after a wait that doubles
+  from 2 s to at most 120 s. A run of at least 60 s counts as healthy and resets that count. After
+  more than 5 quick ends in a row the panel gives up, and only a new `POST /api/services/start`
+  runs the script again. A script that declares `// stall: <seconds>` and prints nothing for that
+  long is asked to stop. It ends at its next operation, so two runs never overlap, and is then
+  started the same way. A service that returns normally (exit 0), or that was asked to stop, stays
+  stopped. Every step is a `panel.rhai` sentence, a `==` line in the service's log, and a typed
+  `service.supervised` event with `{service, state, exit, restarts, quick_exits, quiet_s, stall_s,
+  retry_in_s}`. Its `state` is `ended`, `restarted`, `restart_failed`, `stalled` or `gave_up`. `GET
+  /api/services` shows `restarts`, `exit`, `quiet_s`, `stall_s`, `stalled`, `retry_in_s` and
+  `gave_up` for each service. A Rhai service reads the events with
+  `api_events(#{since: seq, kinds: "service"})` and the current state with `api_services()`.
+
+This is process liveness only. Whether the game makes progress (a company that builds nothing for
+months, a replan that holds on pending approvals) is for a service that reads the game, and that
+service can declare a stall limit of its own so that the panel keeps it running.
+
+Limits:
+
+- No service in `tools/research/mcp-panel/rhai` declares a stall limit. `arena`, `replan`,
+  `rail_monitor` and `rail_steward` catch their own errors and print only when something changes,
+  so silence is not a stall for them (a paused game is silent too).
+- A script blocked inside one call never reaches its next operation. It stays `running` with
+  `stalled: true` and is not started a second time.
+- Nothing starts a service that nobody started: the services of a run are started by hand or by
+  whoever launched the stack.
+- A daemon outside the panel (`mcp-bus-blackboard`, `mcp-hub`) supervises nothing and is
+  supervised by nothing here.
 
 ## Every route works: the generic route check
 
@@ -764,12 +875,13 @@ Prismatic or another AI.
 
 | Surface | What it does |
 |---|---|
-| `openttd.view.news.list`, `GET /api/news?limit=N`, Rhai `api_news(#{limit: 5})` | the news this client has shown, newest first: text, type (`company_info`, `arrival_company`, `subsidies`, ...), style, date; for an advice item `advice` (`vehicle_lost`, `train_stuck`, `vehicle_unprofitable`, `vehicle_old`, `order`, ...); and `refs`, the objects the item names as the news window resolves them (`{vehicle, unit, owner}`, `{station}`, `{tile, x, y}`, `{industry}`, `{town}`, `{engine}`). The panel publishes each item as `news.shown`, so these fields reach the bus, the store's `news` and `advice` views and Rhai `events()` |
+| `openttd.view.news.list`, `GET /api/news?limit=N`, Rhai `api_news(#{limit: 5})` | the news this client has shown, newest first: text, type (`company_info`, `arrival_company`, `subsidies`, ...), style, date; for an advice item `advice` (`vehicle_lost`, `train_stuck`, `vehicle_unprofitable`, `vehicle_old`, `order`, ...); and `refs`, the objects the item names as the news window resolves them (`{vehicle, unit, owner}`, `{station}`, `{tile, x, y}`, `{industry}`, `{town}`, `{engine}`). The panel publishes each item as `news.shown`, so these fields reach the bus, the store's `news` and `advice` views and Rhai `events()`, where `rail_monitor.rhai` reacts to every advice item |
 | `openttd.view.news.show`, `POST /api/news {text, style?, tile / x,y / town / vehicle}` | a news message in the owner's window. With a target it gets a viewport there (style `thin`); `normal` is a newspaper and `small` an information window. It is local to that client: GUI state, not game state, never sent to the server |
 | `openttd.view.news.close`, `POST /api/news/close` | close the news window |
 | event `news.shown` (`/api/events?kinds=news`, SSE) | every new item, from the game or from a caller |
 | main page, News card | the list, plus a form to send a message with an optional town viewport |
 | `narrator.rhai` | every route the bot opens appears as a newspaper with a viewport on its town |
+| `rail_monitor.rhai` with `advice_lib.rhai` | every advice item, within `ADVICE_EVERY_S` (2 s): grouped by advice and vehicle and joined with the vehicle's line (`openttd://vehicles`: orders, profit, owner, `lost`); a tally per company on the shared blackboard (`advice.<company>`, a `rhai.shared` event), a Majordomus mesh `observation` when the panel has a mesh session, and one chat line for the owner's company when the advice is new and still holds ("train 8 lost on line COAL A - B: track broken near tile 1234 (18, 19)?"). It observes only: no game command, no approval |
 
 ### Every window and widget, generically: the GUI client as a derived surface
 
@@ -885,10 +997,12 @@ exits 11 while one is stale; `tools/surfaces/surfaces sync` and `check` run them
 - **Portfolio.** From the best option of every passenger and freight candidate, the planner picks
   the set of investments with the highest total score that fits the budget, a 0/1 knapsack with
   money in thousands. When `MCP_ALGOGLYPH_DIR` names a checkout of AlgoGlyph's flow runner,
-  AlgoGlyph's `knapsack-dp` kernel solves it. `mcp-e2e` takes `~/dev/algoglyph-wt/main` (a checkout of
-  origin/main) or `~/dev/algoglyph` (AlgoGlyph's main carries every planner kernel since 1b8e009), else the newest stacked worktree under
-  `~/dev/algoglyph-wt/feature/`. Either way it takes a checkout only when its flow CLI lists
-  `knapsack-dp`, `track-planning`, `transport-investment` and `action-plan`. On 2026-11-17 main and
+  AlgoGlyph's `knapsack-dp` kernel solves it. `mcp-e2e` sets it to the installed checkout that is
+  cleanly at the pinned commit of the submodule `tools/research/vendor/algoglyph`
+  (`tools/research/algoglyph-pin runner`; ADR 0039): the submodule, else `~/dev/algoglyph-wt/main`
+  or `~/dev/algoglyph`. A checkout at any other commit is passed over. The pin record lists the
+  kernels the stack needs (`knapsack-dp`, `track-planning`, `transport-investment`, `action-plan`),
+  and `algoglyph-pin bump` refuses a commit without them. On 2026-11-17 main and
   `exact-prices` gave identical answers on all four kernels. Otherwise the same dynamic programme
   runs built in, and a unit test pins it to AlgoGlyph's answer on a known case. The answer names
   the solver, the kernel (id, plate, work) and its input. `/world` shows the portfolio and its
@@ -1386,6 +1500,12 @@ only the decisions of the sentence you just typed. `deny all` is kept for the op
 denial cannot execute anything, it only clears the queue, and a cleared queue is what makes the next
 named approval predictable. Approval is named; denial may be wholesale.
 
+*Amended 2026-11-23 (ADR 0041):* the owner ordered approve all, deny all and standing
+"always allow / always deny" rules. They exist now as the owner's own acts over a filter that the
+owner writes (a tool glob and a JSON matcher), never as a walk of the whole queue by a loop. Every
+id is still approved on its own and printed, and every decision a rule makes names the rule; see
+[the approval gate](mechanisms/approval-gate.md#standing-rules-and-bulk-consent).
+
 `mcp-intent-check` proves the four sentences themselves, driven through `POST /api/console`
 against a **dedicated server** — the `_network_dedicated` branch of `ConPlan`, not the branch the
 owner's own windowed client takes, which is covered separately by `mcp-ask-check`: that each one
@@ -1556,6 +1676,95 @@ because each of them runs lines the panel cannot read first. The panel splits a 
 character, so a newline inside a value (an AI's settings, a content query) cannot add a second
 command. Approvals go through `POST /api/approve` with the owner secret, or through the game's own
 console. Withdrawing your own request (`deny`) is still allowed. `mcp-panel-check` tests both cases.
+The same refusal covers who may approve in the game (`approvers`, now `POST /api/approvers` with the
+owner secret), the approval core's standing rules (`rule`, `rules`), its channel and result markers
+(`--via`, `--nonce`: the core trusts a stdin line without `--via` as the console's own) and `deny
+all`, in every spelling `console_word` accepts; Rhai's `console()` goes through `/api/console`, so
+it is refused the same. The owner routes below send them.
+
+### The approvals list and standing rules
+
+The home page's **Approvals** section (`static/approvals.js`, reading `GET /api/approvals`) is
+built for deciding a long queue fast:
+
+- **Yes and No at one place.** Every row has its Yes and No in the column after its checkbox, the
+  same x on every row and large targets. A decided row leaves at once and the next row slides under
+  the pointer with the focus, so the owner clicks down the queue without moving the mouse. A failure
+  brings the row back with the API client's toast. The list is redrawn only when it changed, so a
+  poll never swallows a click.
+- **Picks.** A checkbox per row, a header checkbox for every row the filter shows (indeterminate
+  when some), Shift+click for a range, Space on a focused row. "Approve all (n)" and "Deny all (n)"
+  act on the rows the filter shows, and become "Approve selected (n)" and "Deny selected (n)" while
+  rows are picked. Approve asks first, naming the count. Both go through `POST /api/approve/many`
+  and `/api/deny/many`, one decision per id through the same core, so each id answers as
+  `/api/approve` and `/api/deny` would; failures are named in one red toast. (The core's own `approve
+  all` takes a glob, not the rows a person picked; `POST /api/approve/all` offers it to clients.)
+- **Guards against deciding the wrong row.** A held key decides one row, never the queue: auto-repeat
+  of y, a, n, d, Enter and Space is ignored, and no decisive key is taken for 400 ms after a decision
+  (a held Enter on a focused Yes included). A double click decides one row. A pointer click within
+  400 ms after the rows moved (a decision, a poll that took a row away above) is ignored unless the
+  pointer moved since, so the row that slid under a still pointer is never decided by accident; the
+  bulk buttons have the same guard. A row that a refresh moved (re-ordered, or a row inserted above
+  it, or new) takes no Approve, Deny or Always click for 600 ms (`movedRows`). While the pointer is
+  over the list a refresh never moves its rows: the answer waits and is drawn when the pointer
+  leaves.
+- **Selectors.** Tool and company (when the arguments name one) are derived from the queue, with
+  counts; a search box over the id, tool and arguments; expired rows hidden unless asked for. The
+  filter lives in the address (`a_tool`, `a_company`, `a_q`, `a_expired`).
+- **Keys**, with a row focused: `j`/`k` (or the arrows) move, `y`, `a` or Enter approve, `n` or `d`
+  deny, Space picks. The page lists them above the table.
+- **Owner-only rows** (`openttd.ai.set_settings`) say "decide at the game's console" with the
+  command, have no Yes, no No and no pick, and their rule editor offers only always deny.
+- **Standing rules.** "Always…" on a row opens a small editor prefilled with the row's tool and its
+  arguments as a JSON matcher (plain keys match a subset, `$.a.b` and `$.list[*]` keys are JSON
+  paths, a string is a glob, `"*"` any present value), allow or deny, and "keep across restarts".
+  The core (feature/approval-rules) keeps the rules and applies them to waiting and new approvals,
+  deny winning over allow, and records `approved_via` with the rule; each approval it matched shows
+  the rule. The editor shows its dry run as it is typed: the waiting, unexpired approvals the rule
+  would decide now (an allow rule never an owner-only one), from the core's matcher mirrored in
+  `approvals.js` (`coreMatch`) and `panel.rs` (`core_match`). An allow rule over several tools with
+  a broad matcher is called too broad there and refused by `rule_line`, as the core's
+  `BroadAllowRefusal` refuses it. Broad is structural, the core's `IsBroadMatcher` (`broad_matcher`,
+  `broad`): null, `{}`, or an object whose every entry, under any plain key or path, is a non-empty
+  string of `*` only, an operator object whose only operator is `$ne`, or a nested broad object
+  (`{"company": "*"}`, `{"$.*": "*"}` are broad). A literal, `""`, a glob with any other character
+  or `?`, `$in`, `$lt`/`$lte`/`$gt`/`$gte` and an array narrow; naming a key alone never does. One
+  tool with a broad matcher stays allowed. Below the table, the rules list shows effect, tool glob,
+  matcher, who made it, hits and whether it is kept, each with Remove, which asks first. While the core keeps no rules (its queue answers no `rules`)
+  the list says so and "Always…" is off.
+- **Every line the panel sends to a core that keeps rules carries its channel**: `--via panel` on
+  every approve and deny (one, many, all) and every rule, `--via auto` for the auto-approve switch
+  (`decide_line`, `approve_all_line`, `deny_all_line`, `rule_line`, `via_of`). The core cannot tell
+  stdin lines apart: it trusts a line without `--via` as the console's own, records the channel, and
+  never lets the panel's lines decide an owner-only tool. An older core (no `rules` in its queue)
+  gets neither flag.
+- **One result line per command.** The bulk and rule routes send `--nonce <n>` and wait only for
+  the core's `[approval-core] {"nonce", "ok", "decided", "refused", "skipped", "rule_id", "error"}`
+  line with that nonce (`core_line`, `core_result`): 200 when ok, 422 with the core's `error`
+  ("is not a tool glob", "the matcher is not JSON"), 504 when none came within 3 s. Per id:
+  `decided` 200, `rejected` 422 with the game's reason (approved and carried out, the command
+  refused), `refused` and `skipped` 409 (an entry is an id or `{id, error}`).
+  `tools/research/mcp-rhai/src/fixtures/approval-core-lines.txt` holds the real core's result lines,
+  and `the_real_cores_result_lines_are_read` reads every one. A matcher travels as
+  one console token (`matcher_token`): compact JSON, every `"` as `\"` (the game's tokenizer turns it
+  back), every `;` as `\u003b`, the whole quoted, so no text inside it can end the line or add a
+  command; a glob holds letters, digits and `. _ - * ?` only (`rule_glob`).
+
+### The panel's Approve and Deny, in Chrome
+
+`tools/research/mcp-approval-ui-check` runs the real `mcp-panel` against
+`tools/research/mcp-fake-game`, a stand-in for the dedicated server. It speaks the console on stdin
+and an MCP endpoint, and its one approval queue is seeded so that the page's buttons reach every
+answer: Approve gets 200 executed, 422 rejected, 504 with no decision, 409 consumed elsewhere and
+404 forgotten by the server; Deny gets 200 denied, 504, 409 and 404. Each answer must show on the
+page as a toast. The server's queue must then hold what the buttons did, and every line the change
+adds to `static/app.js` must have run in Chrome (its JS coverage). No process the run started may be
+left. It needs no game build, and the Research Rust workflow runs it on every change to the panel.
+Its last part drives the approvals list against the stand-in's approval-rules core (`fake seed bulk`):
+every checkbox way, the filters and their address, Yes and No under one pointer position, every key,
+Approve selected with its confirmation, Deny all, the rule editor and its refusals, rules deciding
+waiting and new approvals, an allow rule that leaves an owner-only row to the console, Remove, and
+every line of `static/approvals.js` run in Chrome.
 
 ### Approval is bound to the owner
 
@@ -1573,43 +1782,100 @@ pending request (red-team residual risk 3). Approval is now bound to the owner i
   - Auto-approve passes them over (`auto_approve_once`), `--auto-approve` included.
   - The request stays pending for the console.
   - The C++ console path is unchanged.
-- **The owner secret.** `mcp-panel` makes a fresh secret at start from 32 bytes of `/dev/urandom`.
-  It prints the secret once, on its own stdout: `mcp-panel: owner secret <hex>`.
+- **The owner secret.** It lives in one file: `--owner-secret-file FILE`, else
+  `$PRISMATIC_PANEL_OWNER_SECRET_FILE`, else `~/.config/prismatic/panel-owner-secret`
+  (`owner_secret_path`). The first start makes it from 32 bytes of `/dev/urandom`, mode 0600 in a
+  0700 directory; every later start reads the same secret, so a signed-in browser stays signed in
+  across restarts and redeploys (`load_owner_secret`).
+  - A file others may read (any group or other permission bit), or one that holds no secret, stops
+    the panel at start with the `chmod 600` to type; it never serves a weak or shared secret.
+  - The panel prints where the secret lives and the page's address, never the secret:
+    `mcp-panel: owner secret in <file> (sign in once at http://127.0.0.1:<port>/ ...)`. Its stdout
+    ends up in logs (`~/Documents/OpenTTD/coplay-stack.log`) that the secret must not reach.
+  - `--ephemeral-owner-secret` makes a one-shot secret kept nowhere: nobody signs in over HTTP, and
+    the owner approves at the game's console (a battle run, a disposable test).
   - The secret never goes to the bus, the store, the event feed or any answer. Comparisons run in
     constant time (`web_access::same`).
   - `POST /api/approve`, and `POST /api/auto-approve` with `on: true`, need it, else 401. Switching
     off stays open.
   - A client that is not the page sends it as `X-Panel-Owner: <secret>`.
-  - The page needs no change: open it once as `http://127.0.0.1:<port>/?owner=<secret>`. The
-    answer sets the HttpOnly, `SameSite=Strict` cookie `mcp_owner_<port>`, which the one API
-    client sends with every same-origin request. Its Approve button and auto-approve toggle then
-    work as before.
-  - Opened without the secret, those two controls answer 401, and the page shows the reason. When
-    `/dev/urandom` cannot be read the panel has no secret, and approval happens only at the
+  - **The page signs the owner in.** An owner's route answering 401 `refused: "owner_secret"`
+    makes the shell's one API client (`static/shell.js` `api`) open the "Owner sign-in" box instead
+    of a raw error. It names the secret's file (the answer's `secret_file`) and asks for the secret
+    in a password field. `POST /api/owner/login {secret}` sets the HttpOnly, `SameSite=Strict`
+    cookie `mcp_owner_<port>`, kept 12 hours (`OWNER_COOKIE_MAX_AGE`), and answers 204; the refused request is then sent once
+    more. A wrong secret answers 401 after a second's delay and says nothing of its length or
+    prefix; five wrong ones within a minute answer 429 for the rest of it (`owner_login`). The
+    right secret is checked first and always signs in: guesses from any local caller never lock
+    the owner out.
+    `POST /api/owner/logout` clears the cookie. Cancel (or Escape) leaves the refusal shown.
+  - **A launcher opens the page through a one-time link.** `POST /api/owner/once` (the owner
+    secret's alone) answers `{once, url}`; `GET /?once=<nonce>` sets the same cookie once within 60 s
+    and answers 303 to the page without the query, and a spent or unknown nonce answers 401
+    (`owner_once`, `spend_once`). Spending it is a `governance.changed` `owner_session` via
+    `GET ?once=`. mcp-e2e asks for one with the secret on curl's stdin and opens it
+    (`open_owner_page`), so the secret is in no URL, history or process list. `?owner=<secret>`
+    still sets the cookie and also answers 303 to the page without the query.
+  - When `/dev/urandom` cannot be read the panel has no secret, and approval happens only at the
     console (fails closed).
+- **Every change of who may decide what is on the bus** as one `governance.changed` event
+  (`panel.rs` `Game::governance`, read by the digest's "Who changed governance"): `{setting, from,
+  to, via, credential, origin, user_agent, peer, game_date, game_tick}`. `setting` is
+  `auto_approve` (`POST /api/auto-approve`, or `--auto-approve` at start), `owner_session` (sign-in
+  and sign-out), `approvers` (`POST /api/approvers` `{add}` or `{remove}`) or `approval_deadline`
+  (a `prismatic_mcp approval_deadline` line sent through `POST /api/console`, or
+  `$PRISMATIC_MCP_APPROVAL_DEADLINE` at start). `credential` says which credential the request
+  carried, never the credential: `owner-cookie` (the page's cookie), `token` (the secret in
+  `X-Panel-Owner`, or the run token) or `none` (nothing, a wrong secret, or the panel's own start),
+  and `role` whose it is: `owner`, `run` or `none`. `peer` is the address the panel saw the request
+  come from; a client's own `X-Panel-Peer` header is dropped.
+- **The stack's own processes carry a run token**, never the owner secret. mcp-e2e writes a fresh
+  one per run into a 0600 file (`make_run_token`), hands its path to the panel
+  (`--run-token-file`) and to every helper (`mcp-rhai --panel-token-file`), and sends it itself
+  (`stack_post`, on curl's stdin) in `X-Panel-Token`: on no command line, in no log, in no
+  environment. A file its group or others may read stops the panel at start. Without the flag the
+  panel makes one for the scripts it runs in process (`run_token_for`), so its own services carry
+  it too. The run token names a caller as the stack's own (`credential: token`, `role: run`) and
+  opens no owner's route: approving, auto-approve on and the approvers stay the owner secret's.
+  `mcp-duel` holds the token of the stack it drives through `$MCP_E2E_RUN_TOKEN_FILE`.
+- **Changing the game needs a credential** (the owner's decision of 2026-11-23: an allowlist).
+  `POST /api/console` sends a line that reads or chats for anyone, and any other line only for the
+  owner (secret) or the stack (run token); a script sent through `POST /api/rhai` or
+  `/api/rhai/stream` holds the run token only when its caller may change the game. `POST
+  /api/start-ai` without a credential asks the owner: it goes to the game's approval-gated
+  `openttd.ai.start`, whose countdown and default verdict then decide, and a game without that tool
+  starts nothing. `start_bot` has no console fallback any more. `POST /api/view/attach` (which
+  window is the owner's view) needs the owner or the stack. `OWNER_ROUTES` names the routes only the
+  owner secret opens, the run token included.
+- **The owner client's key is the owner's alone.** A client's personal directory
+  (`$TMP/client-home`) holds its `secrets.cfg`, the key that makes the owner's client an approver:
+  mcp-e2e starts every client under `umask 077`, closes the directory to 0700 and the file to 0600
+  (`seal_client_home`), and says so when a `secrets.cfg` is still readable beyond the owner
+  (`open_client_secrets`).
 - **Scripts never approve.** The Rhai `approve(id)` and `auto_approve(true)` raise an error that
   names the console command. They hold no secret, so `POST /api/rhai` cannot approve through them.
 
 What this does not stop, measured honestly:
 
-- **A same-user process can still act as the owner.** Whoever reads the panel's stdout holds the
-  secret: a launcher that captures it, as `mcp-decision-check` does for its own disposable stack,
-  or a process that reads a captured log or the browser's cookie store. The secret raises the bar
-  from "any loopback request" to "a secret only the panel's launcher saw". It is not a sandbox
+- **A same-user process can still act as the owner.** Whoever reads the secret's file holds the
+  secret: a launcher that reads it, as `mcp-decision-check` does for its own disposable stack (a
+  file of that run, through `$PRISMATIC_PANEL_OWNER_SECRET_FILE`), or a process that reads the
+  browser's cookie store. Agents are not given it: it is in no log, on no stdout, in no answer, and
+  the file is 0600. The secret raises the bar from "any loopback request" to "a secret only the
+  owner's account reads". It is not a sandbox
   between processes of one user. The guarantee is the owner-only set, which no HTTP caller can
   approve.
-- **Armed UI input reaches the console.** `mcp-e2e --arm-input` lets a process type into the GUI
-  client's window, and so into its `~` console. On a network client that console approves only
-  the client's own MCP server's queue. Once the approval core (ADR 0038) forwards console
-  approvals to the server, armed input reaches the server's queue too. The in-game control window
-  of PR 66, still open, refuses injected Approve clicks. Typed console lines are not refused.
-- **The page URL with `?owner=` lands in the browser's history.**
-- **Until the approval core lands, a console approval only marks the request approved.** The
-  action runs when its caller resubmits it (ADR 0038, defect 2). An owner-only request approved at
-  the console therefore needs its caller's resubmission, or the approval core, to execute.
+- **Armed UI input approves nothing** (ADR 0038). A process armed with `mcp-e2e --arm-input` can
+  type into the GUI client's window and its `~` console. Such a client never sends an approval:
+  `ClientNetworkGameSocketHandler::SendChat` refuses the line. Its console refuses `approve` and
+  changes to approvers, and so does any input a UI tool injects (`InjectingInput()`). The owner's
+  armed co-play client therefore approves through the panel or from an unarmed client.
+- **A page opened as `?owner=<secret>` by hand still sends the secret in one request**, though the 303 keeps it out of the address bar; the one-time link sends none.
+- **A console approval executes at once** (ADR 0038): an owner-only request approved at the
+  game's console runs then, with no caller resubmitting it.
 
 `cargo test --release --offline --bin mcp-panel` covers every refusal (`owner_only_approvals_are_refused_by_every_panel_channel`,
-`approving_and_auto_approve_on_need_the_owner_secret`, `console_lines_are_read_as_the_game_reads_them_and_no_spelling_approves`,
+`approving_and_auto_approve_on_need_the_owner_secret`, `the_owner_secret_lives_in_one_0600_file_and_survives_a_restart`, `the_owner_signs_in_with_the_secret_and_guessing_is_refused_then_slowed`, `the_sign_in_routes_set_and_clear_the_owner_cookie`, `console_lines_are_read_as_the_game_reads_them_and_no_spelling_approves`,
 `the_console_writer_sends_one_line_only`). `--bin mcp-rhai` covers the script refusal
 (`a_script_cannot_approve_or_switch_auto_approve_on`).
 
@@ -1641,10 +1907,24 @@ The window has no state or list of its own: `openttd.ui.control` (read-only, in 
 dedicated server included) answers the same `Panel::Snapshot()` it draws, so an MCP client, a Rhai
 script and the owner see one thing. `openttd.ui.menu.run {index: 0}` opens it.
 
-Limit: the approvals listed are the queue of the process the window runs in. In a game the owner
-hosts on a dedicated server, the owner's GUI client is another process; its window lists that
-client's queue, and the server's queue is read with `openttd.ui.control` on the server's MCP
-endpoint (or the panel) until approvals reach the client.
+**On a network client the window shows the server's queue.** The client's own MCP server holds
+none of the server's approvals, so in a game the owner plays on a dedicated server the window lists
+the server's queue for the owner's company:
+
+- **Refresh.** Every 5 s the client sends the server `!approvals` privately and reads the
+  `[approvals] {json}` lines of the answer (`detail::ServerApprovalsReader`). The answer to the
+  client's own ask is read, not printed in the chat.
+- **Decisions open the window.** An approval the client has not seen yet opens the window, so a
+  decision that waits (a replan proposal, the answer to `ask` / `do` / `plan`) appears as a
+  decision with Approve and Deny, never as news.
+- **Approve and Deny.** They still run the console's command, which sends `!approve <id>` or
+  `!deny <id>` to the server. There only a registered approver's key approves (`prismatic_mcp
+  approvers`, ADR 0038; [coplay.md](coplay.md) "Who approves"), and the answer comes back as a
+  private message.
+- **Operator rows.** A row the chat may not decide ends with "(the server's operator decides)".
+
+`openttd.ui.control` on the client's MCP answers the same snapshot, the server's rows marked
+`on_server: true`.
 
 ## The world as data: map, stations, road graph
 

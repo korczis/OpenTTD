@@ -770,6 +770,15 @@ mod tests {
         st.insert_events(&[news(1, "advice", "Train #8 is lost"), news(2, "general", "hello"),
                            envelope(&json!({"seq": 3, "kind": "plan.portfolio", "data": {"decision": "bot.portfolio", "choice": {"k": 1}}}),
                                     "panel-v", &json!("s"), Some(2), 150, Some(&json!({"t": 9, "date": "1951-02-04"})))]).unwrap();
+        // build_audit.rhai's writes: the month's last audit of a company wins, other keys stay out.
+        let audit = |seq: i64, key: &str, date: &str, no_exit: i64, fresh: Value| envelope(&json!({"seq": seq, "kind": "rhai.shared",
+            "data": {"op": "set", "key": key, "rev": seq, "writer": "build_audit", "value": {"company": 0, "date": date, "month": &date[..7],
+                "depots": {"road": 3, "rail": 0, "ship": 1}, "exits": {"open": 2, "dead_end": 0, "no_exit": no_exit},
+                "stops": {"drive_through": 1, "bay": 1, "drive_through_share": 0.5}, "duplicate_depots": 1, "duplicate_stations": 0,
+                "defects_total": no_exit + 2, "new_keys": fresh}}}),
+            "panel-v", &json!("s"), Some(2), 160 + seq, Some(&json!({"t": 9, "date": date})));
+        st.insert_events(&[audit(4, "audit.0", "1951-01-05", 1, json!([])), audit(5, "audit.0", "1951-01-20", 2, json!(["no_exit:road:9"])),
+                           audit(6, "audit.0", "1951-02-01", 2, json!([])), audit(7, "audit.cfg", "1951-02-01", 9, json!([]))]).unwrap();
         let r = st.reader().unwrap();
         let q = |sql: &str| r.query(sql).unwrap()["rows"].clone();
         assert_eq!(q("SELECT count(*) FROM run_spans"), json!([[2]]));
@@ -780,7 +789,13 @@ mod tests {
         assert_eq!(q("SELECT advice, refs->0->>'vehicle', text FROM advice"), json!([["vehicle_lost", "7", "Train #8 is lost"]]));
         assert_eq!(q("SELECT count(*) FROM news"), json!([[2]]));
         assert_eq!(q("SELECT decision, choice->>'k' FROM plan_decisions"), json!([["bot.portfolio", "1"]]));
-        assert_eq!(q("SELECT kind, n FROM kind_month ORDER BY kind"), json!([["news.shown", 2], ["plan.portfolio", 1]]));
+        assert_eq!(q("SELECT kind, month, n FROM kind_month ORDER BY kind, month"),
+                   json!([["news.shown", "1951-02", 2], ["plan.portfolio", "1951-02", 1], ["rhai.shared", "1951-01", 2], ["rhai.shared", "1951-02", 2]]));
+        assert_eq!(q("SELECT company, month, game_date, road_depots, ship_depots, open_depots, no_exit_depots, dead_end_depots,
+                      duplicate_depots, duplicate_stations, drive_through_stops, bay_stops, drive_through_share, defects, new_defects
+                      FROM build_audit ORDER BY month"),
+                   json!([[0, "1951-01", "1951-01-20", 3, 1, 2, 2, 0, 1, 0, 1, 1, 0.5, 4, 1],
+                          [0, "1951-02", "1951-02-01", 3, 1, 2, 2, 0, 1, 0, 1, 1, 0.5, 4, 0]]));
         // The store documents itself: every table, view and column, a view's columns too, has its comment.
         let undocumented = q("SELECT name, column_name FROM schema_doc WHERE comment IS NULL OR comment = ''");
         assert_eq!(undocumented, json!([]), "schema_doc rows without a comment");
@@ -906,9 +921,56 @@ mod tests {
         assert_eq!(r.query_bound(trend, &p(json!({"company": 1, "months": 1}))).unwrap()["rows"],
                    json!([["1951-02", 250.0, -50.0, 250.0, -50.0, 3]]));
         assert_eq!(r.query_bound(trend, &p(json!({"company": 1}))).unwrap_err(), "missing parameter: months");
+        // The capital watch's months (capital_watch.rhai): every company of the latest run, oldest
+        // first, the last sample of each month, within $months of the run's newest month.
+        let capital = sql::query("capital_months").unwrap();
+        assert_eq!(r.parameters(capital).unwrap(), vec!["months"]);
+        assert_eq!(r.query_bound(capital, &p(json!({"months": 1}))).unwrap()["rows"],
+                   json!([[0, "A", "1951-02", 180.0, 0.0, 0.0, 2, 180.0], [1, "B", "1951-02", 250.0, 0.0, 0.0, 3, 250.0]]));
+        assert_eq!(r.query_bound(capital, &p(json!({"months": 18}))).unwrap()["rows"].as_array().unwrap().len(), 4);
         // A value is bound, never pasted: a hostile string is just a company that does not exist.
         let _ = r.query_bound(rank, &p(json!({"company": "0; DROP TABLE runs"})));
         assert_eq!(r.query("SELECT count(*) FROM runs").unwrap()["rows"], json!([[1]]));
+    }
+
+    #[cfg(feature = "store")]
+    #[test]
+    fn the_capital_months_follow_one_game_across_the_runs_that_continue_it() {
+        // A panel restarted on a save of its own game starts a new run with a new seed (the owner's
+        // game 21647 ran as three runs, 1950-1992, 1992-2009, 2009-2010); its capital watch then
+        // lost every month before the restart, and with them the fleet growth it judges.
+        let mut st = db::Store::open_in_memory("panel-g").unwrap();
+        let sample = |st: &mut db::Store, ts: i64, date: &str, name: &str, fleet: i64| {
+            let s = json!({"t": ts, "date": date, "companies": [{"id": 0, "name": name, "value": 1.0, "money": 1.0, "fleet": fleet}]});
+            st.insert_samples(&sample_rows(&s, ts)).unwrap();
+        };
+        // Run 1: 1951-01..1951-04. Run 2, restarted on a save of 1951-03: its 1951-03 replaces run
+        // 1's, and run 1's 1951-04, the future that save left behind, is gone.
+        st.insert_run(&json!("s"), Some(1), 10, (None, None, None)).unwrap();
+        for (ts, date) in [(11, "1951-01-05"), (12, "1951-02-05"), (13, "1951-03-05"), (14, "1951-04-05")] { sample(&mut st, ts, date, "Ours", 2); }
+        st.insert_run(&json!("s"), Some(2), 20, (None, None, None)).unwrap();
+        for (ts, date) in [(21, "1951-03-06"), (22, "1951-04-06"), (23, "1951-05-06")] { sample(&mut st, ts, date, "Ours", 5); }
+        let capital = sql::query("capital_months").unwrap();
+        let p = |v: Value| v.as_object().unwrap().clone();
+        let months = |st: &db::Store| -> Vec<(String, i64)> {
+            let out = st.reader().unwrap().query_bound(capital, &p(json!({"months": 18}))).unwrap();
+            out["rows"].as_array().unwrap().iter().map(|r| (r[2].as_str().unwrap().to_string(), r[6].as_i64().unwrap())).collect()
+        };
+        let m = |v: &[(&str, i64)]| v.iter().map(|(a, b)| (a.to_string(), *b)).collect::<Vec<_>>();
+        assert_eq!(months(&st), m(&[("1951-01", 2), ("1951-02", 2), ("1951-03", 5), ("1951-04", 5), ("1951-05", 5)]));
+        let games = st.query("SELECT DISTINCT game_ms FROM game_month").unwrap();
+        assert_eq!(games["rows"], json!([[10]]), "one game, named by its first run");
+        // Run 3 is a new game (it starts before run 2 did, under another name): only its months.
+        st.insert_run(&json!("s"), Some(3), 30, (None, None, None)).unwrap();
+        sample(&mut st, 31, "1950-01-02", "Other", 1);
+        assert_eq!(months(&st), m(&[("1950-01", 1)]));
+        // Run 4 starts two months after run 3 ends, so it continues nothing either.
+        st.insert_run(&json!("s"), Some(4), 40, (None, None, None)).unwrap();
+        sample(&mut st, 41, "1950-03-02", "Other", 7);
+        assert_eq!(months(&st), m(&[("1950-03", 7)]));
+        // A run with no month yet has no game: the watch says it has no months rather than read the last one's.
+        st.insert_run(&json!("s"), Some(5), 50, (None, None, None)).unwrap();
+        assert_eq!(months(&st), m(&[]));
     }
 
     #[cfg(feature = "store")]

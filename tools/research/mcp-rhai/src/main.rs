@@ -22,16 +22,22 @@
 //!   world_plan(limit)                  -> map   town pairs ranked, each with its mode (bus, rail, air)
 //!   world_plan_with(limit, params)     -> map   the same with any parameter overridden (see mcp-plan --defaults)
 //!   world_graph()                      -> map   the road network as nodes, edges and components
-//!   kernel(id, input)                  -> map   one AlgoGlyph kernel on that input (its `result`), through
-//!                                               the flow CLI of $MCP_ALGOGLYPH_DIR (hub_algoglyph.rs); throws
-//!                                               when there is no AlgoGlyph or the kernel refused
-//!   kernels()                          -> array every AlgoGlyph kernel with the input it reads
+//!   kernel(id, input)                  -> map   one AlgoGlyph kernel on that input (its `result`): a
+//!                                               native-rust one in this process, any other through the flow
+//!                                               CLI of the pinned checkout (hub_algoglyph.rs); throws when
+//!                                               there is no AlgoGlyph or the kernel refused
+//!   kernels()                          -> array every AlgoGlyph kernel with the input it reads (the runner's,
+//!                                               then the native-rust ones)
 //!   board_post(claim, text)            -> bool  announce a named claim on the Majordomus board (board.rs):
 //!                                               the server of this checkout, $MAJORDOMUS_URL, or printed
 //!                                               only with $MCP_BOARD_DRY set
 //!   loopback_get(url)                  -> map   GET a JSON document from a loopback URL only (127.0.0.1,
 //!                                               localhost, [::1]), e.g. the LAN battle's /api/leaderboard;
 //!                                               throws for any other host
+//!   build_audit(#{stations, depots, ways, map})  -> map  the construction audit per company (build_rules.rs,
+//!                                               the rules of hub.audit): depots without an exit, duplicate
+//!                                               depots and stations, drive-through against bay stops,
+//!                                               every defect with a stable key; pure, over read() answers
 //!   shared_get(key)                    -> any   a value the panel's scripts and services share, or () (rhai_shared.rs)
 //!   shared_entry(key)                  -> map   the same with its rev, writer and time, or ()
 //!   shared_set(key, value)             -> int   write it; answers the new revision
@@ -70,10 +76,14 @@ use std::time::Duration;
 mod algoglyph;
 #[allow(dead_code)]
 pub mod board;
+#[allow(dead_code)] // the hub's half of the rules (Ways::distance in duplicate_depots) is used through audit
+mod build_rules;
 mod graph;
 mod plan;
 pub mod mesh_records;
 mod prismatic;
+#[cfg(test)]
+mod gap_watch_tests;
 
 use rhai::{Dynamic, Engine, EvalAltResult, Map};
 use serde_json::{json, Value};
@@ -98,15 +108,26 @@ fn set_http_timeout(seconds: i64) -> i64 {
     HTTP_TIMEOUT.with(|t| t.replace(seconds.clamp(1, 3600) as u64)) as i64
 }
 
+/// The header a panel's own script sends its run token in (panel.rs RUN_TOKEN_HEADER): it names the
+/// caller as the stack's own, and never grants an owner's route.
+pub(crate) const RUN_TOKEN_HEADER: &str = "X-Panel-Token";
+
 #[derive(Clone)]
 struct Panel {
     base: String,
+    /// The panel's run token (`--panel-token-file`, or the panel's own for its in-process scripts).
+    token: Option<String>,
 }
 
 impl Panel {
+    /// A request to the panel, with the run token when the script holds one.
+    fn request(&self, method: &str, path: &str) -> ureq::Request {
+        let r = ureq::request(method, &format!("{}{}", self.base, path)).timeout(http_timeout());
+        match &self.token { Some(t) => r.set(RUN_TOKEN_HEADER, t), None => r }
+    }
+
     fn get(&self, path: &str) -> R<Dynamic> {
-        let v: Value = ureq::get(&format!("{}{}", self.base, path))
-            .timeout(http_timeout())
+        let v: Value = self.request("GET", path)
             .call()
             .map_err(|e| format!("GET {path}: {e}"))?
             .into_json()
@@ -115,9 +136,7 @@ impl Panel {
     }
 
     fn post(&self, path: &str, body: Value) -> R<Dynamic> {
-        let resp = ureq::post(&format!("{}{}", self.base, path))
-            .timeout(http_timeout())
-            .send_json(body);
+        let resp = self.request("POST", path).send_json(body);
         let v: Value = match resp {
             Ok(r) => r.into_json().map_err(|e| format!("POST {path}: {e}"))?,
             Err(ureq::Error::Status(code, r)) => {
@@ -293,12 +312,14 @@ fn engine(panel: Panel) -> Engine {
         let params = plan::with_prices(&from_dyn(Dynamic::from_map(params))?, &get("/api/resources/economy/prices").unwrap_or(Value::Null));
         to_dyn(plan::plan(&towns, &g, limit.max(1) as usize, &params, &engines)?)
     });
-    // AlgoGlyph's kernels, e.g. kernel("human-pointing", #{from: [0, 0], to: [640, 320], width: 64.0, seed: 7}).
+    // AlgoGlyph's kernels, e.g. kernel("human-pointing", #{from: [0, 0], to: [640, 320], width: 64.0, seed: 7});
+    // a native-rust one of kernels() runs in this process (src/algoglyph_native.rs).
     e.register_fn("kernel", |id: &str, input: Map| -> R<Dynamic> {
-        let v = algoglyph::flow(&["kernel", id, "-"], Some(&from_dyn(Dynamic::from_map(input))?))?;
+        let v = algoglyph::kernel(id, &from_dyn(Dynamic::from_map(input))?)?;
         to_dyn(kernel_result(id, v)?)
     });
-    e.register_fn("kernels", || -> R<Dynamic> { to_dyn(algoglyph::flow(&["kernels"], None)?) });
+    e.register_fn("kernels", || -> R<Dynamic> { to_dyn(algoglyph::kernels()?) });
+    register_build_audit(&mut e);
     // The Majordomus board (board.rs): one session for the whole script, opened on the first post on
     // the server `majordomus serve ensure` names for this checkout ($MAJORDOMUS_URL overrides), or
     // printed only when $MCP_BOARD_DRY is set.
@@ -391,6 +412,13 @@ fn script_cannot_approve(call: &str) -> String {
 
 /// What a kernel answered, as a script reads it: the `result` of `{ok: true, result}`; a refusal
 /// (`ok: false` on the answer or on its result) is an error naming the kernel and its reasons.
+/// `build_audit(#{stations, depots, ways, map})`: the construction audit of build_rules.rs, the rules
+/// hub.audit judges by, over the four resources as `read()` answers them (any may be () when not
+/// published). Pure: no call to the game or the panel.
+fn register_build_audit(e: &mut Engine) {
+    e.register_fn("build_audit", |input: Map| -> R<Dynamic> { to_dyn(build_rules::audit(&from_dyn(Dynamic::from_map(input))?)) });
+}
+
 fn kernel_result(id: &str, v: Value) -> Result<Value, String> {
     let r = v.get("result").cloned().unwrap_or_else(|| v.clone());
     if v.get("ok") == Some(&Value::Bool(false)) || r.get("ok") == Some(&Value::Bool(false)) {
@@ -432,15 +460,24 @@ fn derive(e: &mut Engine, panel: &Panel) -> (Vec<String>, Vec<String>) {
             None => to_dyn(v),
         }
     };
-    if let Ok(cat) = panel.get("/api/catalogue").and_then(from_dyn) {
-        for t in cat.pointer("/tools/result/tools").and_then(Value::as_array).into_iter().flatten() {
-            let Some(name) = t.get("name").and_then(Value::as_str) else { continue };
-            let (p1, n1) = (panel.clone(), name.to_string());
-            e.register_fn(ident(name), move |args: Map| -> R<Dynamic> { call(&p1, &n1, from_dyn(Dynamic::from_map(args))?) });
-            let (p0, n0) = (panel.clone(), name.to_string());
-            e.register_fn(ident(name), move || -> R<Dynamic> { call(&p0, &n0, json!({})) });
-            tools.push(ident(name));
-        }
+    // A game the panel runs may not answer yet (a service started right after the panel came up):
+    // wait for it rather than run without its functions. No game: nothing to wait for.
+    let wait = match panel.get("/api/status").and_then(from_dyn) {
+        Ok(Value::Object(st)) if st.get("server_running").and_then(Value::as_bool) == Some(true) => derive_wait(),
+        _ => Duration::ZERO,
+    };
+    let names = until_listed("the game's MCP tools", wait, || {
+        panel.get("/api/catalogue").and_then(from_dyn).ok().map(|cat: Value| {
+            cat.pointer("/tools/result/tools").and_then(Value::as_array).into_iter().flatten()
+                .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string)).collect()
+        }).unwrap_or_default()
+    });
+    for name in names {
+        let (p1, n1) = (panel.clone(), name.clone());
+        e.register_fn(ident(&name), move |args: Map| -> R<Dynamic> { call(&p1, &n1, from_dyn(Dynamic::from_map(args))?) });
+        let (p0, n0) = (panel.clone(), name.clone());
+        e.register_fn(ident(&name), move || -> R<Dynamic> { call(&p0, &n0, json!({})) });
+        tools.push(ident(&name));
     }
     // One function per operation of the panel's own OpenAPI document (api_<operationId>): every
     // route the panel declares, and every route it derives from the catalogue, is callable here.
@@ -467,21 +504,48 @@ fn derive(e: &mut Engine, panel: &Panel) -> (Vec<String>, Vec<String>) {
         }
     }
     let mut commands = Vec::new();
-    if let Ok(out) = panel.post("/api/console", json!({"command": "list_cmds", "wait": 1.0})).and_then(from_dyn) {
-        for line in out.get("output").and_then(Value::as_array).into_iter().flatten() {
-            let Some(cmd) = line.as_str().map(str::trim) else { continue };
-            if cmd.is_empty() || !cmd.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
-                continue;
-            }
-            let fname = format!("con_{}", ident(cmd));
-            let (p0, c0) = (panel.clone(), cmd.to_string());
-            e.register_fn(fname.clone(), move || -> R<Dynamic> { console_lines(&p0, &c0) });
-            let (p1, c1) = (panel.clone(), cmd.to_string());
-            e.register_fn(fname.clone(), move |args: &str| -> R<Dynamic> { console_lines(&p1, &format!("{c1} {args}")) });
-            commands.push(fname);
-        }
+    let cmds = until_listed("the game's console commands", wait, || {
+        panel.post("/api/console", json!({"command": "list_cmds", "wait": 1.0})).and_then(from_dyn).ok().map(|out: Value| {
+            out.get("output").and_then(Value::as_array).into_iter().flatten()
+                .filter_map(|l| l.as_str().map(str::trim))
+                .filter(|c| !c.is_empty() && c.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+                .map(str::to_string).collect()
+        }).unwrap_or_default()
+    });
+    for cmd in cmds {
+        let fname = format!("con_{}", ident(&cmd));
+        let (p0, c0) = (panel.clone(), cmd.clone());
+        e.register_fn(fname.clone(), move || -> R<Dynamic> { console_lines(&p0, &c0) });
+        let (p1, c1) = (panel.clone(), cmd.clone());
+        e.register_fn(fname.clone(), move |args: &str| -> R<Dynamic> { console_lines(&p1, &format!("{c1} {args}")) });
+        commands.push(fname);
     }
     (tools, commands)
+}
+
+/// How long derive() waits for a running game to answer (its MCP tools, list_cmds) before the
+/// script starts without those functions: $PRISMATIC_RHAI_DERIVE_WAIT_S, default 60 s. A service
+/// the panel started right after it came up used to run with no con_* at all ("Function not
+/// found" on con_say until it was restarted).
+fn derive_wait() -> Duration {
+    Duration::from_secs(std::env::var("PRISMATIC_RHAI_DERIVE_WAIT_S").ok().and_then(|v| v.parse().ok()).unwrap_or(60))
+}
+
+/// `fetch` again every 2 s until it lists something or `wait` has passed; the last list (empty
+/// when nothing answered, said on stderr, since the script then lacks `what`).
+fn until_listed<T>(what: &str, wait: Duration, mut fetch: impl FnMut() -> Vec<T>) -> Vec<T> {
+    let start = std::time::Instant::now();
+    loop {
+        let got = fetch();
+        let left = wait.saturating_sub(start.elapsed());
+        if !got.is_empty() || left.is_zero() {
+            if got.is_empty() && !wait.is_zero() {
+                eprintln!("mcp-rhai: {what}: none listed within {} s; the script runs without them", wait.as_secs());
+            }
+            return got;
+        }
+        std::thread::sleep(left.min(Duration::from_secs(2)));
+    }
 }
 
 fn console_lines(panel: &Panel, command: &str) -> R<Dynamic> {
@@ -539,7 +603,12 @@ pub(crate) fn rhai_dir() -> std::path::PathBuf {
 /// (and from the hub, when given), and `import` resolved against MCP_RHAI_PATH, else the panel's
 /// rhai/ library. mcp-rhai runs one script in it; mcp-panel runs /api/rhai scripts in it in process.
 pub(crate) fn host(base: &str, hub: Option<&str>) -> Engine {
-    let panel = Panel { base: base.trim_end_matches('/').to_string() };
+    host_as(base, hub, None)
+}
+
+/// [`host`] for a script that holds the panel's run `token` ([`RUN_TOKEN_HEADER`] on every call).
+pub(crate) fn host_as(base: &str, hub: Option<&str>, token: Option<String>) -> Engine {
+    let panel = Panel { base: base.trim_end_matches('/').to_string(), token };
     let mut engine = engine(panel.clone());
     engine.set_module_resolver(rhai::module_resolvers::FileModuleResolver::new_with_path(rhai_dir()));
     let (mut tools, commands) = derive(&mut engine, &panel);
@@ -558,10 +627,38 @@ pub(crate) fn host(base: &str, hub: Option<&str>) -> Engine {
     engine
 }
 
+/// A token or secret kept in a file only its owner reads: the trimmed text of `path`. Err for a file
+/// that cannot be read, is empty, or that its group or others may read (a secret must not be).
+pub(crate) fn read_secret_file(path: &str) -> Result<String, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?.permissions().mode();
+    if mode & 0o077 != 0 {
+        return Err(format!("{path} is readable beyond its owner (mode {:o}): chmod 600 {path}", mode & 0o777));
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let token = text.trim();
+    if token.is_empty() { return Err(format!("{path} is empty")); }
+    Ok(token.to_string())
+}
+
+/// `--panel-token-file FILE` taken out of `args`: the run token in FILE (never on the command line
+/// itself, where a process list would show it), None without the flag.
+fn take_token_file(args: &mut Vec<String>) -> Result<Option<String>, String> {
+    let Some(i) = args.iter().position(|a| a == "--panel-token-file") else { return Ok(None) };
+    if i + 1 >= args.len() { return Err("--panel-token-file needs a file".into()); }
+    let file = args.remove(i + 1);
+    args.remove(i);
+    read_secret_file(&file).map(Some)
+}
+
 fn main() {
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
+    let token = take_token_file(&mut args).unwrap_or_else(|e| {
+        eprintln!("mcp-rhai: {e}");
+        std::process::exit(2);
+    });
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("usage: mcp-rhai [--panel URL] [--hub URL] (<script.rhai> | -e '<script>')");
+        println!("usage: mcp-rhai [--panel URL] [--panel-token-file FILE] [--hub URL] (<script.rhai> | -e '<script>')");
         return;
     }
     let mut base = "http://127.0.0.1:8800".to_string();
@@ -592,11 +689,11 @@ fn main() {
             }
         },
         _ => {
-            eprintln!("usage: mcp-rhai [--panel URL] [--hub URL] (<script.rhai> | -e '<script>')");
+            eprintln!("usage: mcp-rhai [--panel URL] [--panel-token-file FILE] [--hub URL] (<script.rhai> | -e '<script>')");
             std::process::exit(2);
         }
     };
-    let engine = host(&base, hub.as_deref());
+    let engine = host_as(&base, hub.as_deref(), token);
     match engine.eval::<Dynamic>(&script) {
         Ok(v) if !v.is_unit() => println!("{v}"),
         Ok(_) => {}
@@ -607,12 +704,49 @@ fn main() {
     }
 }
 
+// The capital watch's tests (mcp-panel/rhai/capital_watch.rhai), a file of their own.
+#[cfg(test)]
+mod capital_watch_tests;
+
 #[cfg(test)]
 mod tests {
+    /// A file holding `text` with `mode`, in a fresh directory of this test.
+    fn token_file(name: &str, text: &str, mode: u32) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mcp-rhai-token-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("token");
+        std::fs::write(&f, text).unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
+        f.display().to_string()
+    }
+
+    #[test]
+    fn the_run_token_comes_from_a_file_only_its_owner_reads() {
+        let ok = token_file("ok", "  t0ken\n", 0o600);
+        assert_eq!(super::read_secret_file(&ok).unwrap(), "t0ken");
+        let wide = token_file("wide", "t0ken", 0o640);
+        assert!(super::read_secret_file(&wide).unwrap_err().contains("chmod 600"));
+        let empty = token_file("empty", " \n", 0o600);
+        assert!(super::read_secret_file(&empty).unwrap_err().contains("is empty"));
+        assert!(super::read_secret_file("/nonexistent/token").is_err());
+        let mut args: Vec<String> = ["--panel", "http://x", "--panel-token-file", ok.as_str(), "s.rhai"].map(String::from).to_vec();
+        assert_eq!(super::take_token_file(&mut args).unwrap().as_deref(), Some("t0ken"));
+        assert_eq!(args, ["--panel", "http://x", "s.rhai"], "the flag and its file are taken out");
+        assert_eq!(super::take_token_file(&mut args).unwrap(), None, "no flag, no token");
+        let mut bare = vec!["--panel-token-file".to_string()];
+        assert!(super::take_token_file(&mut bare).is_err());
+        let p = super::Panel { base: "http://127.0.0.1:9".into(), token: Some("t0ken".into()) };
+        assert_eq!(p.request("GET", "/api/status").header(super::RUN_TOKEN_HEADER), Some("t0ken"));
+        let p = super::Panel { base: "http://127.0.0.1:9".into(), token: None };
+        assert_eq!(p.request("GET", "/api/status").header(super::RUN_TOKEN_HEADER), None);
+    }
+
     #[test]
     fn a_script_cannot_approve_or_switch_auto_approve_on() {
         // Port 9 (discard) answers nothing: a refusal that needed the panel would be a connection error.
-        let e = super::engine(super::Panel { base: "http://127.0.0.1:9".into() });
+        let e = super::engine(super::Panel { base: "http://127.0.0.1:9".into(), token: None });
         for call in ["approve(7)", "auto_approve(true)"] {
             let err = e.eval::<rhai::Dynamic>(call).unwrap_err().to_string();
             assert!(err.contains("approval is the owner's") && err.contains("prismatic_mcp approve"), "{call}: {err}");
@@ -896,6 +1030,113 @@ mod tests {
                            "OpenTTD panel-1 d rail: no problems"]);
     }
 
+    /// A rail station of the company that no train of it calls at is reported, whatever the line
+    /// records say (a line that failed before its train logged none); a station a train calls at,
+    /// a road stop, another company's station and another company's train are not counted. The
+    /// report ranks it right after a line without a train, and the bot's own words for a train it
+    /// did not buy or a line it gave up are rail warnings (research/incident-2026-11-23-trainless-lines.md).
+    #[test]
+    fn rail_monitor_reports_rail_stations_no_train_calls_at() {
+        let v = rail(r#"
+            let st = [ #{ id: 1, owner: 0, name: "Mine", facilities: ["train"] },
+                       #{ id: 2, owner: 0, name: "Mill", facilities: ["train", "truck"] },
+                       #{ id: 8, owner: 0, name: "Woods", facilities: ["train"] },
+                       #{ id: 9, owner: 0, name: "Bus", facilities: ["bus"] },
+                       #{ id: 10, owner: 1, name: "Theirs", facilities: ["train"] },
+                       #{ id: 11, owner: 0, name: "Old", facilities: () } ];
+            let ours = train(5, 10, 0, 0, 4, 90, 0);
+            let theirs = train(6, 10, 0, 0, 4, 90, 0); theirs.owner = 1;
+            theirs.orders = [#{ type: "goto_station", destination: 8 }];
+            let t = rl::trainless_stations(0, st, [ours, theirs]);
+            let ids = []; for x in t { ids.push(x.id); }
+            let recs = rl::records_from_events(ev);
+            let lines = rl::lines_of(0, recs, [], stations, 64);
+            let warn = rl::rail_warnings([
+                #{ data: #{ text: "PrismaticAI: locomotive not bought: ERR_NOT_ENOUGH_CASH" } },
+                #{ data: #{ text: "PrismaticAI: rail line X is built but its first train was not bought (cash); it waits for one" } },
+                #{ data: #{ text: "PrismaticAI: rail line Y given up (no depot); its two stations are removed" } },
+                #{ data: #{ text: "PrismaticAI heartbeat: date=1" } } ]);
+            let r = rl::report(0, lines, [ours, theirs], warn, st);
+            let kinds = []; for x in r { kinds.push(x.kind); }
+            let none = rl::trainless_stations(0, [st[0], st[1]], [ours]);
+            [`${ids}`, t[0].text, warn.len(), `${kinds}`, none.len(), rl::problem_rank("nope"),
+             rl::digest("p", "d", r, 1).contains("1 trainless_station")]
+        "#);
+        assert_eq!(v, vec!["[8]", "rail station 8 Woods has no train calling", "3",
+                           r#"["unserved", "trainless_station", "warning", "warning", "warning"]"#, "0", "8", "true"]);
+    }
+
+    /// The advice the monitor reacts to (advice_lib.rhai), on the rail fixture: news.shown events
+    /// with an advice and refs as the panel publishes them, a lost train on the COAL line, an
+    /// unprofitable train, an order advice for a vehicle that is gone, and another company's lost
+    /// road vehicle.
+    const ADVICE_FIXTURE: &str = r#"
+        import "advice_lib" as al;
+        let news = [
+            #{ kind: "news.shown", seq: 10, data: #{ type: "advice", text: "Train 8 is lost", date: "1950-02-01", advice: "vehicle_lost", refs: [#{ vehicle: 5, unit: 8, owner: 0 }] } },
+            #{ kind: "news.shown", seq: 11, data: #{ type: "industry_other", text: "Grain production up", date: "1950-02-01" } },
+            #{ kind: "ai.log", seq: 12, data: #{ company: 0, text: "PrismaticAI heartbeat" } },
+            #{ kind: "news.shown", seq: 13, data: #{ type: "advice", text: "Train 8 is lost", date: "1950-02-03", advice: "vehicle_lost", refs: [#{ vehicle: 5, unit: 8, owner: 0 }] } },
+            #{ kind: "news.shown", seq: 14, data: #{ type: "advice", text: "Train 9 is unprofitable", date: "1950-02-03", advice: "vehicle_unprofitable", refs: [#{ vehicle: 6, unit: 9, owner: 0 }] } },
+            #{ kind: "news.shown", seq: 15, data: #{ type: "advice", text: "Train 4 has too few orders", date: "1950-02-04", advice: "order", refs: [#{ vehicle: 7, unit: 4, owner: 0 }] } },
+            #{ kind: "news.shown", seq: 16, data: #{ type: "advice", text: "Road Vehicle 3 is lost", date: "1950-02-04", advice: "vehicle_lost", refs: [#{ vehicle: 20, unit: 3, owner: 1 }] } },
+        ];
+        let lost = train(5, 10, 0, 0, 4, 90, 0); lost.unit = 8; lost.x = 2; lost.y = 7; lost.lost = true;
+        let poor = train(6, 500, -3000, -100, 4, 90, 0); poor.unit = 9; poor.orders = [];
+        let rv = train(20, 10, 0, 0, 1, 30, 0); rv.type = "road"; rv.owner = 1; rv.unit = 3; rv.x = 1; rv.y = 1; rv.lost = true;
+        let vehicles = [lost, poor, rv];
+        stations[0].name = "Mine";
+        let lines = rl::lines_of(0, rl::records_from_events(ev), vehicles, stations, 64);
+        let groups = al::group(al::items(news));
+        let en = []; for g in groups { en.push(al::enrich(g, vehicles, stations, lines)); }
+        fn group_keys(gs) { let k = []; for g in gs { k.push(g.key); } `${k}` }
+    "#;
+
+    fn advice(script: &str) -> Vec<String> {
+        rail(&format!("{ADVICE_FIXTURE}\n{script}"))
+    }
+
+    /// Only advice items count, one advice about one vehicle is one group however often it
+    /// repeats, and each is joined with its vehicle now: the bot's line label for a train on a
+    /// line, the stops' names for another vehicle, where it is, and whether it still holds.
+    #[test]
+    fn advice_is_grouped_by_vehicle_and_joined_with_its_line() {
+        let v = advice(r#"
+            [al::items(news).len(), group_keys(groups), en[0].count, en[0].line, en[0].actionable,
+             al::chat_line(en[0]), al::chat_line(en[1]), en[2].exists, en[2].actionable,
+             al::chat_line(en[3]), `${al::companies(en)}`, al::what("some_new_advice")]
+        "#);
+        assert_eq!(v, vec!["5", r#"["vehicle_lost:5", "vehicle_unprofitable:6", "order:7", "vehicle_lost:20"]"#, "2",
+                           "COAL A - B", "true",
+                           "train 8 lost on line COAL A - B: track broken near tile 500 (2, 7)? (2 times)",
+                           "train 9 unprofitable: lost 3000 last year, -100 this year",
+                           "false", "false",
+                           "road vehicle 3 lost on line Mine - station 2: road broken near tile 500 (1, 1)?",
+                           "[0, 1]", "some new advice"]);
+    }
+
+    /// The owner hears what still holds, of their company only, once within the repeat window; the
+    /// tally counts every item and keeps one entry per group; the mesh record names the company.
+    #[test]
+    fn advice_is_tallied_per_company_and_said_once_to_the_owner() {
+        let v = advice(r#"
+            let t = al::tally((), 0, en, "1950-02-04", 20);
+            let t2 = al::tally(t, 0, en, "1950-02-05", 20);
+            let small = al::tally((), 0, en, "1950-02-04", 2);
+            let obs = al::observation("panel-1", 0, en, "1950-02-04");
+            [group_keys(al::to_say(en, 0, #{}, 100, 600)), group_keys(al::to_say(en, 0, #{ "vehicle_lost:5": 90 }, 100, 600)),
+             group_keys(al::to_say(en, 0, #{ "vehicle_lost:5": 90 }, 700, 600)), al::to_say(en, (), #{}, 100, 600).len(),
+             t.total, `${t.by_advice.vehicle_lost} ${t.by_advice.vehicle_unprofitable} ${t.by_advice.order}`, t.recent.len(),
+             t2.total, t2.recent.len(), small.recent.len(), small.recent[1].key, obs.kind, obs.task, obs.title,
+             al::chat_lines(en, 3).len(), al::chat_lines(en, 3)[3]]
+        "#);
+        assert_eq!(v, vec![r#"["vehicle_lost:5", "vehicle_unprofitable:6"]"#, r#"["vehicle_unprofitable:6"]"#,
+                           r#"["vehicle_lost:5", "vehicle_unprofitable:6"]"#, "3",
+                           "4", "2 1 1", "3", "8", "3", "2", "order:7", "observation", "openttd:panel-1:advice:0",
+                           "OpenTTD panel-1 1950-02-04: company 1 advice: 2 vehicle_lost, 1 vehicle_unprofitable, 1 order",
+                           "4", "and 1 more advice: see the panel's advice view"]);
+    }
+
     #[test]
     fn every_hub_method_but_streams_is_a_rhai_function() {
         assert_eq!(hub_ident("hub.audit"), "hub_audit");
@@ -926,18 +1167,37 @@ mod tests {
     /// for AlgoGlyph parity; runs only where an AlgoGlyph checkout with that kernel is found.
     #[test]
     fn a_script_gets_the_human_pointing_kernel_bit_for_bit() {
-        if !algoglyph::dir().join("src/plates/human-pointing").is_dir() {
-            eprintln!("skip: no AlgoGlyph checkout with human-pointing at {}", algoglyph::dir().display());
+        // The pinned submodule is checked out wherever mcp-rhai builds, but its flow CLI runs only
+        // once its node_modules are installed (algoglyph-pin install): a checkout that cannot run is
+        // a skip, as one without the kernel is.
+        if !algoglyph::runnable(&algoglyph::dir()) || !algoglyph::dir().join("src/plates/human-pointing").is_dir() {
+            eprintln!("skip: no installed AlgoGlyph checkout with human-pointing at {}", algoglyph::dir().display());
             return;
         }
         let golden: Value = serde_json::from_str(&std::fs::read_to_string(
             concat!(env!("CARGO_MANIFEST_DIR"), "/../mcp-human/golden/human-pointing.v1.json")).unwrap()).unwrap();
-        let e = engine(Panel { base: "http://127.0.0.1:9".into() });
+        let e = engine(Panel { base: "http://127.0.0.1:9".into(), token: None });
         for c in golden["cases"].as_array().unwrap().iter().take(3) {
             let script = format!("kernel(\"human-pointing\", #{{from: {}, to: {}, width: {:.1}, seed: {}, drag: {}}})",
                 c["from"], c["to"], c["width"].as_f64().unwrap(), c["seed"], c["drag"]);
             let got = from_dyn(e.eval::<Dynamic>(&script).unwrap()).unwrap();
             assert_eq!(got["samples"], c["samples"], "case {c}");
+        }
+    }
+
+    /// A script's kernel() on a native-rust kernel of kernels() runs in this process (I0227): no
+    /// runner is needed. kernels() needs the runner; it is called only where none is installed
+    /// (the refusal names the install), so the test never boots npm.
+    #[test]
+    fn a_script_runs_a_native_algoglyph_kernel_in_process() {
+        let e = engine(Panel { base: "http://127.0.0.1:9".into(), token: None });
+        let id = algoglyph::native::entries(&serde_json::json!([]))[0]["id"].as_str().unwrap().to_string();
+        let got = from_dyn(e.eval::<Dynamic>(&format!("kernel(\"{id}\", #{{keys: [3, 1, 2]}})")).unwrap()).unwrap();
+        assert_eq!(got["outcome"], "sorted", "{got}");
+        assert_eq!(got["keys"], serde_json::json!([1, 2, 3]));
+        assert!(e.eval::<Dynamic>(&format!("kernel(\"{id}\", #{{keys: \"x\"}})")).unwrap_err().to_string().contains("refused"));
+        if !algoglyph::runnable(&algoglyph::dir()) {
+            assert!(e.eval::<Dynamic>("kernels()").unwrap_err().to_string().contains("algoglyph-pin install"));
         }
     }
 
@@ -971,6 +1231,119 @@ mod tests {
         assert_eq!(v, vec!["230", "107", "-200", "-283", "470", "15", "-1", "21", "-1"]);
     }
 
+    /// The build audit service, every line of it, against fakes of the panel: the first round is the
+    /// baseline (written, no chat) and deletes the key of a company that is gone, a look within the
+    /// same month audits nothing, a new month with four new defects in the owner's company writes
+    /// them and says one line naming three, and a failed read is reported and the service goes on
+    /// until BUILD_AUDIT_ROUNDS.
+    #[test]
+    fn build_audit_service_writes_every_company_and_chats_only_new_owner_defects() {
+        use std::sync::{Arc, Mutex};
+        use super::build_rules::tests::{depot, world};
+        use serde_json::{json, Value};
+        let mut e = lib_engine();
+        super::register_build_audit(&mut e);
+        let looks = Arc::new(Mutex::new(0i64));
+        let shared: Arc<Mutex<std::collections::BTreeMap<String, Value>>> = Arc::new(Mutex::new(
+            [("audit.7", json!({"keys": []})), ("audit.x", json!(1)), ("other", json!(2))].into_iter().map(|(k, v)| (k.to_string(), v)).collect()));
+        let (said, printed, sets) = (Arc::new(Mutex::new(Vec::<String>::new())), Arc::new(Mutex::new(Vec::<String>::new())), Arc::new(Mutex::new(0)));
+        e.register_fn("env", |name: &str| -> String { if name == "BUILD_AUDIT_ROUNDS" { "4".into() } else { String::new() } });
+        let l = looks.clone();
+        e.register_fn("sleep", move |_ms: i64| { *l.lock().unwrap() += 1; });
+        let l = looks.clone();
+        e.register_fn("read", move |uri: &str| -> super::R<rhai::Dynamic> {
+            let n = *l.lock().unwrap();
+            let mut w = world();
+            if n >= 2 {
+                let list = w["depots"]["data"]["depots"].as_array_mut().unwrap();
+                for (i, y) in [0, 1, 2, 3].iter().enumerate() { list.push(depot(20 + i as i64, 0, "road", (9, *y), Some((8, *y)))); }
+            }
+            match uri {
+                "openttd://game/state" if n == 3 => Err("game gone".into()),
+                "openttd://game/state" => { let date = ["1951-01-05", "1951-01-20", "1951-02-01"][n as usize]; super::to_dyn(json!({"game_date": date})) }
+                "openttd://stations" => super::to_dyn(w["stations"].clone()),
+                "openttd://depots" => super::to_dyn(w["depots"].clone()),
+                "openttd://map/ways" => super::to_dyn(w["ways"].clone()),
+                "openttd://map" => super::to_dyn(w["map"].clone()),
+                // The owner co-plays company 0 as the registered approver (ttd::owner_company()).
+                "openttd://approvals" => super::to_dyn(json!({"data": {"approver_companies": [{"company": 0, "client_id": 2}]}})),
+                other => Err(format!("unexpected read {other}").into()),
+            }
+        });
+        let s = shared.clone();
+        e.register_fn("shared_get", move |k: &str| -> super::R<rhai::Dynamic> {
+            s.lock().unwrap().get(k).cloned().map_or(Ok(rhai::Dynamic::UNIT), super::to_dyn)
+        });
+        let (s, c) = (shared.clone(), sets.clone());
+        e.register_fn("shared_set", move |k: &str, v: rhai::Dynamic| -> super::R<i64> {
+            s.lock().unwrap().insert(k.to_string(), super::from_dyn(v)?);
+            *c.lock().unwrap() += 1;
+            Ok(1)
+        });
+        let s = shared.clone();
+        e.register_fn("shared_delete", move |k: &str| -> bool { s.lock().unwrap().remove(k).is_some() });
+        let s = shared.clone();
+        e.register_fn("shared_keys", move |p: &str| -> rhai::Array {
+            s.lock().unwrap().keys().filter(|k| k.starts_with(p)).cloned().map(rhai::Dynamic::from).collect()
+        });
+        let t = said.clone();
+        e.register_fn("con_say", move |text: &str| { t.lock().unwrap().push(text.to_string()); });
+        let p = printed.clone();
+        e.on_print(move |s| p.lock().unwrap().push(s.to_string()));
+        let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../mcp-panel/rhai/build_audit.rhai")).unwrap();
+        e.run(&script).unwrap();
+
+        assert_eq!(*looks.lock().unwrap(), 3, "four looks, a sleep between each");
+        assert_eq!(*sets.lock().unwrap(), 4, "two companies in each of the two months");
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.keys().cloned().collect::<Vec<_>>(), vec!["audit.0", "audit.1", "audit.x", "other"],
+                   "audit.7 (no such company now) deleted; keys that are not audit.<company> kept");
+        let a0 = &shared["audit.0"];
+        assert_eq!((a0["month"].clone(), a0["date"].clone(), a0["baseline"].clone(), a0["defects_total"].clone()),
+                   (json!("1951-02"), json!("1951-02-01"), json!(false), json!(8)));
+        assert_eq!(a0["new_keys"], json!(["no_exit:road:19", "no_exit:road:29", "no_exit:road:39", "no_exit:road:9"]));
+        assert_eq!(a0["keys"].as_array().unwrap().len(), 8);
+        assert_eq!((a0["exits"]["no_exit"].clone(), a0["stops"]["drive_through_share"].clone(), a0["network"].clone()), (json!(5), json!(0.5), json!(true)));
+        assert_eq!(shared["audit.1"]["new_keys"], json!([]));
+        let said = said.lock().unwrap();
+        assert_eq!(said.len(), 1, "one line, only for the owner's new defects: {said:?}");
+        assert!(said[0].starts_with("\"[build-audit] build audit, 4 new: road depot at 9,1: its entrance 8,1 does not lead into it; "), "{}", said[0]);
+        assert!(said[0].ends_with(" (+1 more)\""), "{}", said[0]);
+        let printed = printed.lock().unwrap();
+        assert_eq!(printed.len(), 4, "{printed:?}");
+        assert!(printed[0].starts_with("build audit: a look at the date every 20 s"));
+        assert_eq!(printed[1], "build audit 1951-01-05: company 1: 4 defect(s), 0 new; company 2: 3 defect(s), 0 new");
+        assert_eq!(printed[2], "build audit 1951-02-01: company 1: 8 defect(s), 4 new; company 2: 3 defect(s), 0 new");
+        assert!(printed[3].starts_with("build audit: ") && printed[3].contains("game gone"), "{}", printed[3]);
+    }
+
+    /// A round with nothing built says so and writes nothing; a key that held no keys list counts
+    /// all of its company's defects as new.
+    #[test]
+    fn build_audit_round_of_an_empty_game_and_of_a_foreign_key() {
+        let mut e = lib_engine();
+        super::register_build_audit(&mut e);
+        e.register_fn("env", |_: &str| String::new());
+        let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../mcp-panel/rhai/build_audit.rhai")).unwrap();
+        // The script's functions and its constants, not its loop.
+        let fns = e.compile(&script).unwrap().clone_functions_only();
+        let consts: String = script.lines().filter(|l| l.starts_with("const ")).map(|l| format!("{l}\n")).collect();
+        let w = super::to_dyn(super::build_rules::tests::world()).unwrap();
+        let mut scope = rhai::Scope::new();
+        scope.push("w", w);
+        let out: rhai::Array = e.eval_ast_with_scope(&mut scope, &e.compile(consts + r#"
+            let empty = round(build_audit(#{}), #{}, ["audit.3"], 0, "1950-01-01");
+            let a = build_audit(w);
+            let r = round(a, #{ "0": #{ stale: true } }, [], 0, "1950-02-01");
+            [empty.writes.len(), empty.deletes, empty.summary, type_of(empty.chat),
+             r.writes[0].value.new_keys.len(), r.chat.starts_with("build audit, 4 new:"), r.chat.ends_with("(+1 more)"),
+             is_audit_key("audit."), is_audit_key("audit.1x"), is_audit_key("audits.1"), key_of(4), every_s(), rounds()]
+        "#).unwrap().merge(&fns)).unwrap();
+        let v: Vec<String> = out.iter().map(|x| x.to_string()).collect();
+        assert_eq!(v, vec!["0", "[\"audit.3\"]", "build audit 1950-01-01: nothing built", "()", "4", "true", "true",
+                           "false", "false", "false", "audit.4", "20", "0"]);
+    }
+
     /// Advice for a town that refuses stations names the remedies with their rules, and the likes
     /// and dislikes come from the model's effects.
     #[test]
@@ -985,4 +1358,242 @@ mod tests {
         assert_eq!(v, vec!["plant 9 tree tiles near the town", "serve or remove the idle stations",
                            "src/tree_cmd.cpp CmdPlantTree", "true", "true", "build freely"]);
     }
+
+    /// The progress watchdog (mcp-panel/rhai/watchdog.rhai): a company whose vehicles and stations
+    /// do not change for longer than the threshold is stalled, its reasons are read from the panel
+    /// (pending approvals for it, replan's hold, money against line_budget, a stalled service), the
+    /// owner's company is told once, and the threshold follows the quiet times seen.
+    #[test]
+    fn watchdog_service_finds_a_stall_says_why_once_and_tunes_its_threshold() {
+        use std::sync::{Arc, Mutex};
+        use serde_json::{json, Value};
+        let mut e = lib_engine();
+        let looks = Arc::new(Mutex::new(0i64));
+        let shared: Arc<Mutex<std::collections::BTreeMap<String, Value>>> = Arc::new(Mutex::new(
+            [("replan.0", json!({"held": "18 earlier change(s) wait for the owner's approval"}))]
+                .into_iter().map(|(k, v)| (k.to_string(), v)).collect()));
+        let said = Arc::new(Mutex::new(Vec::<String>::new()));
+        e.register_fn("env", |name: &str| -> String { if name == "WATCHDOG_ROUNDS" { "5".into() } else { String::new() } });
+        let l = looks.clone();
+        e.register_fn("sleep", move |_ms: i64| { *l.lock().unwrap() += 1; });
+        let l = looks.clone();
+        e.register_fn("read", move |uri: &str| -> super::R<rhai::Dynamic> {
+            let n = *l.lock().unwrap();
+            // Company 1 buys a bus in every round; company 0 never changes after the first round.
+            let tick = [74 * 100, 74 * 105, 74 * 110, 74 * 120, 74 * 140][n as usize];
+            match uri {
+                "openttd://game/state" => super::to_dyn(json!({"game_tick": tick, "game_date": format!("1951-01-{:02}", n + 1)})),
+                "openttd://stations" => super::to_dyn(json!({"data": {"stations": [{"owner": 0}, {"owner": 0}, {"owner": 1}]}})),
+                "openttd://approvals" => super::to_dyn(json!({"data": {"approver_companies": [{"company": 0, "client_id": 2}]}})),
+                "openttd://companies" => super::to_dyn(json!({"data": {"companies": [
+                    {"id": 0, "name": "Owner Co", "money": 9000, "fleet": {"train": 1, "road": 25, "ship": 0, "aircraft": 6}},
+                    {"id": 1, "name": "Rival", "money": 90000, "fleet": {"train": 0, "road": 10 + n, "ship": 0, "aircraft": 0}}]}})),
+                other => Err(format!("unexpected read {other}").into()),
+            }
+        });
+        e.register_fn("status", || -> super::R<rhai::Dynamic> {
+            super::to_dyn(json!({"pending": [{"id": 22, "tool": "openttd.ai.set_setting", "args": {"company": 0, "name": "fr2_to", "value": 3}},
+                                             {"id": 23, "tool": "openttd.ai.set_setting", "args": {"company": 1, "name": "fr2_to", "value": 4}}]}))
+        });
+        e.register_fn("api_services", || -> super::R<rhai::Dynamic> {
+            super::to_dyn(json!({"services": [{"name": "replan", "stalled": false}, {"name": "arena", "stalled": true}]}))
+        });
+        e.register_fn("api_bots", || -> super::R<rhai::Dynamic> {
+            super::to_dyn(json!({"running": [{"id": 0, "settings": [{"name": "line_budget", "value": 30000}]}]}))
+        });
+        let s = shared.clone();
+        e.register_fn("shared_get", move |k: &str| -> super::R<rhai::Dynamic> {
+            s.lock().unwrap().get(k).cloned().map_or(Ok(rhai::Dynamic::UNIT), super::to_dyn)
+        });
+        let s = shared.clone();
+        e.register_fn("shared_set", move |k: &str, v: rhai::Dynamic| -> super::R<i64> {
+            s.lock().unwrap().insert(k.to_string(), super::from_dyn(v)?);
+            Ok(1)
+        });
+        let t = said.clone();
+        e.register_fn("con_say", move |text: &str| { t.lock().unwrap().push(text.to_string()); });
+        let printed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let p = printed.clone();
+        e.on_print(move |s| p.lock().unwrap().push(s.to_string()));
+        let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../mcp-panel/rhai/watchdog.rhai")).unwrap();
+        e.run(&script).unwrap();
+
+        // A line every round: the heartbeat its `// stall:` declaration needs, and what it found;
+        // before them, once, the cold start and where it came from (here the declared fallback).
+        let printed = printed.lock().unwrap();
+        assert_eq!(printed.len(), 7, "the start line, the cold start and one per round: {printed:?}");
+        assert_eq!(printed[1], "watchdog: cold start 7 day(s), fallback: the store did not answer");
+        assert_eq!(printed[2], "watchdog 1951-01-01: threshold 7 day(s), stalled: none");
+        assert_eq!(printed[6], "watchdog 1951-01-05: threshold 7 day(s), stalled: Owner Co (40 d)");
+        assert_eq!(*looks.lock().unwrap(), 4, "five rounds, a sleep between each");
+        let shared = shared.lock().unwrap();
+        let w0 = &shared["watchdog.0"];
+        assert_eq!((w0["since_day"].clone(), w0["quiet_days"].clone(), w0["stalled"].clone(), w0["said"].clone()),
+                   (json!(100), json!(40), json!(true), json!(true)), "{w0}");
+        assert_eq!(w0["signature"], json!("train 1 road 25 ship 0 aircraft 6 stations 2"));
+        assert_eq!(w0["reasons"], json!([
+            "1 approval(s) wait for the owner (first #22)",
+            "replan holds: 18 earlier change(s) wait for the owner's approval",
+            "money 9000 is below the line budget 30000",
+            "service arena is stalled"]));
+        let w1 = &shared["watchdog.1"];
+        assert_eq!((w1["quiet_days"].clone(), w1["stalled"].clone()), (json!(0), json!(false)), "the rival buys every round: {w1}");
+        // Company 1's quiet times 5, 5, 10, 20 were seen; four are fewer than MIN_GAPS, so the start value holds.
+        assert_eq!(shared["watchdog.tuning"]["gaps"], json!([5, 5, 10, 20]));
+        assert_eq!(shared["watchdog.tuning"]["threshold_days"], json!(7));
+        let said = said.lock().unwrap();
+        assert_eq!(said.len(), 1, "the owner's company is told once per stall: {said:?}");
+        assert!(said[0].starts_with("\"[watchdog] Owner Co: nothing built or bought for 10 game day(s) (threshold 7): 1 approval(s) wait"), "{}", said[0]);
+    }
+
+    /// derive()'s wait for a game that does not answer yet: it asks again until something is
+    /// listed, gives up after the wait with what it last got, and never waits without a game.
+    #[test]
+    fn until_listed_asks_again_until_the_game_answers_and_gives_up_after_the_wait() {
+        use std::time::Duration;
+        let mut n = 0;
+        let got = super::until_listed("x", Duration::from_secs(30), || { n += 1; if n < 3 { vec![] } else { vec!["con_say"] } });
+        assert_eq!((got, n), (vec!["con_say"], 3), "the third answer lists it");
+        let mut m = 0;
+        let start = std::time::Instant::now();
+        let none: Vec<&str> = super::until_listed("x", Duration::from_millis(300), || { m += 1; vec![] });
+        assert!(none.is_empty() && m >= 2 && start.elapsed() < Duration::from_secs(2), "asked {m} times, then gave up");
+        let mut k = 0;
+        let _: Vec<&str> = super::until_listed("x", Duration::ZERO, || { k += 1; vec![] });
+        assert_eq!(k, 1, "no game: asked once");
+    }
+
+    /// ttd::owner_company(), the one source of the owner's company every service asks: the
+    /// $OWNER_COMPANY override, else where a registered approver plays (openttd://approvals), else
+    /// the first company the panel's AI runs, else (); a failed source is skipped, never fatal, and
+    /// a script-defined function reaches it through the global import.
+    #[test]
+    fn owner_company_is_derived_from_the_override_the_approver_seat_or_the_panel_ai() {
+        use serde_json::{json, Value};
+        use std::sync::{Arc, Mutex};
+        let case = |over: &str, approvals: Option<Value>, ai: &str, running: Value| -> rhai::Dynamic {
+            let mut e = lib_engine();
+            let over = over.to_string();
+            e.register_fn("env", move |name: &str| -> String { if name == "OWNER_COMPANY" { over.clone() } else { String::new() } });
+            let a = Arc::new(Mutex::new(approvals));
+            e.register_fn("read", move |uri: &str| -> super::R<rhai::Dynamic> {
+                match (uri, a.lock().unwrap().clone()) {
+                    ("openttd://approvals", Some(v)) => super::to_dyn(v),
+                    _ => Err(format!("unexpected read {uri}").into()),
+                }
+            });
+            let ai = ai.to_string();
+            e.register_fn("status", move || -> super::R<rhai::Dynamic> { super::to_dyn(json!({"ai": ai.clone()})) });
+            let r = Arc::new(Mutex::new(running));
+            e.register_fn("api_bots", move || -> super::R<rhai::Dynamic> { super::to_dyn(json!({"running": r.lock().unwrap().clone()})) });
+            e.eval::<rhai::Dynamic>("import \"ttd\" as ttd; fn owner() { ttd::owner_company() } owner()").unwrap()
+        };
+        let seat = |c: Value| Some(json!({"data": {"approver_companies": [{"company": c, "client_id": 2}, {"company": 6, "client_id": 3}]}}));
+        let bots = json!([{"id": 4, "ai": "AAAHogEx"}, {"id": 2.0, "ai": "PrismaticAI"}]);
+        assert_eq!(case("5", seat(json!(1)), "PrismaticAI", bots.clone()).as_int().unwrap(), 5, "the override wins");
+        assert_eq!(case("", seat(json!(1)), "PrismaticAI", bots.clone()).as_int().unwrap(), 1, "then the approver's seat, the first one");
+        assert_eq!(case("", seat(json!(3.0)), "", json!([])).as_int().unwrap(), 3, "a float id is an integer");
+        assert_eq!(case("", Some(json!({"data": {"approver_companies": []}})), "PrismaticAI", bots.clone()).as_int().unwrap(), 2,
+                   "no approver plays: the panel's AI, not another bot");
+        assert_eq!(case("", None, "", bots.clone()).as_int().unwrap(), 4, "approvals unreadable, no AI named: the first running bot");
+        assert!(case("", None, "PrismaticAI", json!([])).is_unit(), "nothing known: ()");
+    }
+
+    /// The threshold follows the data: the start value until MIN_GAPS quiet times, then 1.5 times
+    /// their 90th percentile within MIN_DAYS..MAX_DAYS; a new signature resets the quiet time.
+    #[test]
+    fn watchdog_threshold_and_assessment_are_pure() {
+        let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../mcp-panel/rhai/watchdog.rhai")).unwrap();
+        let functions = script.split("\nlet looks = 0;").next().unwrap().to_string();
+        let out: rhai::Array = lib_engine().eval(&format!(r#"{functions}
+            [threshold_of([]), threshold_of([1, 2, 3, 4]), threshold_of([10, 10, 10, 10, 10]),
+             threshold_of([1, 1, 1, 1, 1]), threshold_of([400, 400, 400, 400, 400]),
+             threshold_of([2, 4, 6, 8, 10, 12, 14, 16, 18, 20]),
+             assess((), "a", 10, 7).value.quiet_days, assess((), "a", 10, 7).ended,
+             assess(#{{ signature: "a", since_day: 10, said: true }}, "a", 30, 7).value.stalled,
+             assess(#{{ signature: "a", since_day: 10, said: true }}, "a", 30, 7).value.said,
+             assess(#{{ signature: "a", since_day: 10 }}, "b", 30, 7).ended,
+             assess(#{{ signature: "a", since_day: 10 }}, "b", 30, 7).value.said,
+             reasons(0, [], (), 5, 0, [])[0]]
+        "#)).unwrap();
+        let got: Vec<String> = out.iter().map(|x| x.to_string()).collect();
+        assert_eq!(got, vec!["7", "7", "15", "7", "365", "27", "0", "", "true", "true", "20", "false",
+                             "nothing that holds it is visible; the bot itself chose to build nothing"]);
+    }
+
+    /// replan's monthly profit (mcp-panel/rhai/replan.rhai): the plan's freight price of a chosen
+    /// line, else the planner's own monthly profit of its option, else the record's realised profit
+    /// per earning line of its mode, else nothing. Game 21647's passenger plan predicted 0 a month
+    /// in every round while 11 of 12 lines earned.
+    #[test]
+    fn replan_prices_an_unpriced_line_at_the_records_realised_profit() {
+        let e = lib_engine();
+        let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../mcp-panel/rhai/replan.rhai")).unwrap();
+        // The script's functions and its constants, not its loop.
+        let fns = e.compile(&script).unwrap().clone_functions_only();
+        let consts: String = script.lines().filter(|l| l.starts_with("const ")).map(|l| format!("{l}\n")).collect();
+        let out: rhai::Array = e.eval_ast(&e.compile(consts + r#"
+            // Company 0 (game 21647, 2000-09-12): six rail lines, one of them of two trains and one
+            // earning nothing, two road lines and a young one, and a line of another company.
+            let v = |owner, t, dests, profit, age| #{ owner: owner, type: t, age: age, profit_last_year: profit,
+                                                      orders: dests.map(|d| #{ destination: d }) };
+            let vs = [v.call(0, "train", [1, 2], 101035, 900), v.call(0, "train", [2, 1], 101035, 800), v.call(0, "train", [3, 4], 192455, 900),
+                      v.call(0, "train", [5, 6], 119870, 900), v.call(0, "train", [7, 8], 70719, 900),
+                      v.call(0, "train", [9, 10], 43915, 900), v.call(0, "train", [11, 12], 0, 900),
+                      v.call(0, "road", [13, 14], 4690, 900), v.call(0, "road", [15, 16], 204.0, 900),
+                      v.call(0, "road", [17, 18], 9999, 100), v.call(1, "aircraft", [19, 20], 391755, 900)];
+            let rec = record_of(0, vs);
+            let line = |mode, from, to, cargo_id| #{ mode: mode, from: #{ id: from, name: "x" }, to: #{ id: to, name: "y" }, cargo_id: cargo_id };
+            let two = line.call("rail", 3, 12, ()); two.vehicles = 2.0;
+            let rail = predicted_monthly([two], #{}, rec);
+            let own = line.call("air", 6, 7, ()); own.monthly_profit = 777.0;
+            let zero = line.call("bus", 8, 9, ()); zero.monthly_profit = 0.0;
+            // Another company's freight line: no price in this company's plan, so nothing, whatever its option says.
+            let theirs = line.call("freight_rail", 8, 9, 1); theirs.monthly_profit = 400.0; theirs.kind = "freight";
+            let mixed = predicted_monthly([line.call("freight_rail", 7, 9, 1), line.call("bus", 1, 2, ()), own, line.call("air", 4, 5, ()), zero, theirs],
+                                          #{ "7>9:1": 5300.4 }, rec);
+            let losing = record_of(0, [v.call(0, "road", [1, 2], -500, 900)]);
+            [rec.lines, rec.earned, rec.by_mode.rail.profit, rec.by_mode.road.lines,
+             realised_monthly(rec, "rail"), realised_monthly(rec, "freight_rail"), realised_monthly(rec, "bus"),
+             type_of(realised_monthly(rec, "air")), type_of(realised_monthly(losing, "bus")),
+             rail.monthly, rail.planner, rail.record, rail.unpriced, rail.earned.rail,
+             mixed.monthly, mixed.planner, mixed.record, mixed.unpriced, mixed.earned.road,
+             predicted_monthly([], #{}, rec).monthly]
+        "#).unwrap().merge(&fns)).unwrap();
+        let v: Vec<String> = out.iter().map(|x| x.to_string()).collect();
+        // Rail per vehicle: 101035 (the two-train line), 192455, 119870, 70719, 43915 over 5 earning
+        // lines and 12: 8799, times the 2 vehicles the chosen option buys. Mixed: 5300 + 203 + 777 +
+        // 203 (a planner price of 0 falls to the record), with the foreign aircraft's line and another
+        // company's freight line unpriced.
+        assert_eq!(v, vec!["8", "7", "629029", "2", "8799", "8799", "203", "()", "()",
+                           "17598", "0", "1", "0", "5", "6483", "2", "2", "2", "2", "0"]);
+    }
+
+    fn strategy(script: &str) -> Vec<String> {
+        let out: rhai::Array = lib_engine().eval(&format!("import \"strategy_lib\" as sl;\n{script}")).unwrap();
+        out.iter().map(|x| x.to_string()).collect()
+    }
+
+    /// strategy_lib's pure helpers over the board's values (src/panel_strategy.rs shapes them):
+    /// the chosen lines, the town warnings of one company or all, the headline, reserved keys.
+    #[test]
+    fn strategy_lib_reads_the_strategists_board_values() {
+        let v = strategy(r#"
+            let plan = #{ portfolio: #{ chosen: [
+                #{ cargo: "Coal", mode: "freight_rail", from: "Mine", to: "Plant", score: 4000 },
+                #{ cargo: (), mode: "bus", from: "Aville", to: "Btown", score: 900 } ] } };
+            let towns = #{ companies: [
+                #{ company: 0, warnings: [#{ town: "Aville", rating: -260, advice: [#{ what: "plant 9 tree tiles near the town" }] }] },
+                #{ company: 1, warnings: [#{ town: "Ctown", rating: (), advice: [] }] } ] };
+            let all = sl::warnings(towns, ());
+            let summary = #{ cycle: 3, game_date: "1951-02-01", lines: 2, total_score: 4900, solver: "builtin knapsack", town_warnings: 2 };
+            [sl::lines(plan)[0], sl::lines(plan)[1], sl::lines(#{ error: "x" }).len(), all.len(), sl::warnings(towns, 1)[0], all[0],
+             sl::headline(summary), sl::headline(()), sl::is_reserved("strategy.plan"), sl::is_reserved("mesh.peers"), sl::is_reserved("rail.hint")]
+        "#);
+        assert_eq!(v, vec!["Coal freight_rail Mine -> Plant score 4000", "bus Aville -> Btown score 900", "0", "2",
+                           "company 1: Ctown (rating unknown): no advice", "company 0: Aville (rating -260): plant 9 tree tiles near the town",
+                           "cycle 3 at 1951-02-01: 2 lines, score 4900, by builtin knapsack; 2 town warning(s)", "no strategy yet",
+                           "true", "true", "false"]);
+    }
+
 }

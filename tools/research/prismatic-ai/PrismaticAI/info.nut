@@ -212,7 +212,7 @@ class PrismaticAI extends AIInfo {
 		}
 		AddSetting({
 			name = "own_lines",
-			description = "Freight rail lines the bot plans itself once every line the planner handed over was tried and money waits (0: none; the panel sets it for a bot it starts from a plan, so a bot started without one stays unplanned).",
+			description = "Freight rail lines the bot plans itself once every line the planner handed over was tried and money waits. With autopilot=1, planned or not, at least 10 (main.nut Behaviour); 0 means none only with autopilot=0, and planned_freight_only=1 turns them off under any plan.",
 			min_value = 0, max_value = 32,
 			easy_value = 18, medium_value = 18, hard_value = 18, custom_value = 18,
 			flags = CONFIG_INGAME,
@@ -306,7 +306,7 @@ class PrismaticAI extends AIInfo {
 		});
 		AddSetting({
 			name = "own_fail_pause",
-			description = "After this many own freight lines in a row could not be built, try no more that game year (a failed line still costs its stations); 0: never pause.",
+			description = "After this many own freight lines in a row could not be built, try no more that game year (a failed line still costs its stations); 0: at most 8 a game year (main.nut OWN_FAIL_YEAR_MAX).",
 			min_value = 0, max_value = 10,
 			easy_value = 6, medium_value = 6, hard_value = 6, custom_value = 6, step_size = 1,
 			flags = CONFIG_INGAME,
@@ -403,6 +403,13 @@ class PrismaticAI extends AIInfo {
 			flags = CONFIG_INGAME,
 		});
 		AddSetting({
+			name = "air_add_full",
+			description = "Air yield (after AAAHogEx, whose planes fly 89% full): one more plane calls at an airport of ours only while the planes flying from it are this percent full: a plane added to an air route (fleet growth, InvestSurplus) needs the route's flying planes that full, a new autopilot route from an airport we have (air_reuse) the planes flying from that airport (fleet.nut AirRouteHasDemand, autopilot.nut BestAirPair; 0: off).",
+			min_value = 0, max_value = 100,
+			easy_value = 0, medium_value = 0, hard_value = 0, custom_value = 0, step_size = 5,
+			flags = CONFIG_INGAME,
+		});
+		AddSetting({
 			name = "rail_twin_max",
 			description = "Rail capacity (after AAAHogEx's double track): most twin lines, each a second line with its own track and platforms between the same two industries, built when a line runs all its trains and still has a trainload waiting (steward.nut TwinLines; 0: off).",
 			min_value = 0, max_value = 24,
@@ -432,7 +439,7 @@ class PrismaticAI extends AIInfo {
 		});
 		AddSetting({
 			name = "autopilot",
-			description = "1 (default): a bot started without a plan from the panel (no planner line, air or rail pair) grows on its own: in-bot steward, own freight lines (at least 8), intercity roads, up to 30 routes and a 5000 reserve. 0: the unplanned bot stays as small as its settings say (the duels' rival before 2026-11-19).",
+			description = "1 (default): the bot grows on its own, with or without a plan from the panel: in-bot steward, own freight lines (at least 10), intercity roads, up to 30 routes and at most a 5000 reserve; a plan's lines are built on top, its passenger pair in a heartbeat that starts no own freight line, or after two years of waiting. 0: the bot stays as small as its settings say (the duels' rival before 2026-11-19).",
 			min_value = 0, max_value = 1,
 			easy_value = 1, medium_value = 1, hard_value = 1, custom_value = 1,
 			flags = CONFIG_INGAME | CONFIG_BOOLEAN,
@@ -440,6 +447,29 @@ class PrismaticAI extends AIInfo {
 		AddSetting({
 			name = "self_steward",
 			description = "1: with no steward's target for a rail line, the bot applies the Rhai steward's policy itself (lengthen, add a train, shrink, close) and reinvests idle money in more own lines beyond own_lines (steward.nut); 0: lines run what the external steward sets.",
+			min_value = 0, max_value = 1,
+			easy_value = 1, medium_value = 1, hard_value = 1, custom_value = 1,
+			flags = CONFIG_INGAME | CONFIG_BOOLEAN,
+		});
+		/* The in-bot steward's capital rules (steward.nut, lines.nut): a full-load train takes the
+		 * cargo it waits for, so "a trainload waiting" rarely shows that a line is short of trains. */
+		AddSetting({
+			name = "steward_rating",
+			description = "In-bot steward: an earning rail line whose source station rates its cargo below this percent gets one more train (up to trains_max, its newest train at least 90 days old, a source platform free). The rating falls with the days between pickups, which a full-load train hides from the cargo waiting (steward.nut; 0: off, only waiting cargo grows a line).",
+			min_value = 0, max_value = 100,
+			easy_value = 55, medium_value = 55, hard_value = 55, custom_value = 55, step_size = 5,
+			flags = CONFIG_INGAME,
+		});
+		AddSetting({
+			name = "steward_target",
+			description = "In-bot steward: 1 (default): a freight rail line that earns gets the trains that carry its monthly production (its producer and the ones feeding its source station) over one round trip, in batches (at most doubling a month, up to trains_max), its newest train at least 90 days old (steward.nut LineTrainTarget); 0: only the waiting-cargo and rating rules grow a line, one train at a time.",
+			min_value = 0, max_value = 1,
+			easy_value = 1, medium_value = 1, hard_value = 1, custom_value = 1,
+			flags = CONFIG_INGAME | CONFIG_BOOLEAN,
+		});
+		AddSetting({
+			name = "steward_borrow",
+			description = "1 (default): a rail line whose trains earn may borrow for the next train the steward set, while the loan stays at most half its limit and the headroom left holds a line budget and two quarters of running costs (lines.nut FundTrain); 0: a new train only from the bank balance, which RepaySurplus keeps near the reserve.",
 			min_value = 0, max_value = 1,
 			easy_value = 1, medium_value = 1, hard_value = 1, custom_value = 1,
 			flags = CONFIG_INGAME | CONFIG_BOOLEAN,
@@ -563,6 +593,28 @@ class PrismaticAI extends AIInfo {
 			easy_value = 2, medium_value = 2, hard_value = 2, custom_value = 2, step_size = 1,
 			flags = CONFIG_INGAME,
 		});
+		/* RESEARCH-ONLY: ships (ships.nut). Off by default: new behaviour is measured before it is on. */
+		AddSetting({
+			name = "ships_max",
+			description = "Ships (ships.nut): most water routes the bot plans itself, from an oil rig or a coastal producer to an acceptor by the sea, or between two coastal towns, one a heartbeat when money plus loan headroom reach line_budget; the fleet grows them like road and air routes (0, the default: no ships).",
+			min_value = 0, max_value = 30,
+			easy_value = 0, medium_value = 0, hard_value = 0, custom_value = 0, step_size = 1,
+			flags = CONFIG_INGAME,
+		});
+		AddSetting({
+			name = "ships_cap",
+			description = "Ships: most ships per water route, for the fleet's additions where cargo waits and InvestSurplus (fleet.nut), and for how many a new route is planned with (ships.nut).",
+			min_value = 1, max_value = 20,
+			easy_value = 6, medium_value = 6, hard_value = 6, custom_value = 6, step_size = 1,
+			flags = CONFIG_INGAME,
+		});
+		AddSetting({
+			name = "ships_max_tiles",
+			description = "Ships: the longest water route, in tiles between its two ends (the shortest is 20; ships.nut).",
+			min_value = 40, max_value = 500,
+			easy_value = 150, medium_value = 150, hard_value = 150, custom_value = 150, step_size = 10,
+			flags = CONFIG_INGAME,
+		});
 		AddSetting({
 			name = "air_planes",
 			description = "Aircraft on the planner's air route.",
@@ -571,6 +623,82 @@ class PrismaticAI extends AIInfo {
 			easy_value = 1, medium_value = 1, hard_value = 1, custom_value = 1,
 			step_size = 1,
 			flags = CONFIG_INGAME,
+		});
+		/* Yield (fleet.nut RouteLoad, RoadPays; autopilot.nut AirRoutesPay): money goes where it earns. */
+		AddSetting({
+			name = "load_add_min",
+			description = "Yield: no vehicle is added to a road, air or water route (fleet growth, InvestSurplus) whose vehicles ran under this percent full over the last heartbeats, sampled while they run (fleet.nut RouteLoad; 0 (default): off; 50 cost 29.6% of company value over 24 replayed 20-year arena matches, with 332 fewer planes, 2026-11-23).",
+			min_value = 0, max_value = 100,
+			easy_value = 0, medium_value = 0, hard_value = 0, custom_value = 0, step_size = 5,
+			flags = CONFIG_INGAME,
+		});
+		AddSetting({
+			name = "road_yield",
+			description = "Yield: a new bus route is built only while our road vehicles a year old earned, last year, at least this percent of their price between them; before any is a year old, only while fewer than road_probes road routes run (fleet.nut RoadPays; 0: off).",
+			min_value = 0, max_value = 200,
+			easy_value = 20, medium_value = 20, hard_value = 20, custom_value = 20, step_size = 5,
+			flags = CONFIG_INGAME,
+		});
+		AddSetting({
+			name = "road_probes",
+			description = "Yield: how many bus routes run before any road vehicle is a year old and road_yield can judge them (fleet.nut RoadPays).",
+			min_value = 0, max_value = 30,
+			easy_value = 2, medium_value = 2, hard_value = 2, custom_value = 2, step_size = 1,
+			flags = CONFIG_INGAME,
+		});
+		AddSetting({
+			name = "air_yield_routes",
+			description = "Yield: autopilot air routes beyond air_routes_max, one at a time, each once every air route we fly has planes a year old that earned last year at least their price / invest_ppv_div a plane (autopilot.nut AirRoutesPay; 0: off).",
+			min_value = 0, max_value = 30,
+			easy_value = 8, medium_value = 8, hard_value = 8, custom_value = 8, step_size = 1,
+			flags = CONFIG_INGAME,
+		});
+		/* Capital allocator (capital.nut): where money above the reserve goes, once a heartbeat. */
+		AddSetting({
+			name = "capital_alloc",
+			description = "Capital allocator, once a heartbeat in place of the plain loan repayment (capital.nut). 1: keep one loan interval above the stay-afloat floor, so a few days of costs no longer trigger a rescue and a 90-day construction freeze; 2 (and 1): before repaying, buy the investment with the best measured return whose payback is within invest_ppv_div years: one more vehicle on a road, air or water route (behind the fleet's caps and load guards) or one more train on an earning rail line with cargo waiting or a low source rating, or hold the money for it; 3 (default, and 2): after a quarter with money idle and no loan, one new air route where the air fleet as a whole pays; 0: repay everything above twice the reserve, as before.",
+			min_value = 0, max_value = 3,
+			easy_value = 3, medium_value = 3, hard_value = 3, custom_value = 3, step_size = 1,
+			flags = CONFIG_INGAME,
+		});
+		/* RESEARCH-ONLY test hook (rail.nut BuildTrain, TestRefuseDepot; lines.nut TestForgetTrainless): drives the paths a crowded map takes
+		 * only by chance, so the headless fitness check runs them on every change. */
+		AddSetting({
+			name = "test_trainless",
+			description = "RESEARCH-ONLY test hook. 1: the first train of every new rail line, and every other new line's depot, is refused as if for money, so the line waits trainless for KeepLinesServed to buy it; 2: as 1, and once a game month the bot forgets its lines that still have no train, as a restart would, so AdoptTrainlessLines (monthly in this mode, yearly otherwise) takes them back from the map. 0 (default): off.",
+			min_value = 0, max_value = 2,
+			easy_value = 0, medium_value = 0, hard_value = 0, custom_value = 0,
+			step_size = 1,
+			flags = CONFIG_NONE,
+		});
+		/* RESEARCH-ONLY test hook (lines.nut FundTrain): the borrowing path for a train runs only when the
+		 * bank is short of a train's price, which RepaySurplus and income rarely leave it. */
+		AddSetting({
+			name = "test_borrow",
+			description = "RESEARCH-ONLY test hook. 1: when the steward adds a train, FundTrain counts the bank as holding only the cash reserve, so every such train is borrowed for, within the bounds of steward_borrow (the loan at most half its limit, a line budget and two quarters of running costs left), and RepaySurplus pays it back. 0 (default): off.",
+			min_value = 0, max_value = 1,
+			easy_value = 0, medium_value = 0, hard_value = 0, custom_value = 0,
+			flags = CONFIG_BOOLEAN,
+		});
+		/* RESEARCH-ONLY test hook (main.nut TestFreightSlots): handed freight slots written one
+		 * setting at a time, as the panel and the re-planner write them. */
+		AddSetting({
+			name = "test_freight_slots",
+			description = "RESEARCH-ONLY test hook. 1: the handed freight slots (fr_*) are not read from the settings but from main.nut TestFreightSlots, which hands the bot's own best freight line half written, then incoherent (an acceptor that does not take the cargo, a cargo the producer does not make), then flipping between two acceptors, then whole; FreightLines must try it once, only when whole. Run it with planned_freight_only=1. 0 (default): off.",
+			min_value = 0, max_value = 1,
+			easy_value = 0, medium_value = 0, hard_value = 0, custom_value = 0,
+			step_size = 1,
+			flags = CONFIG_NONE,
+		});
+		/* RESEARCH-ONLY test hook (rail.nut TestClaimRace): the producer-claim race that only the second
+		 * claim check settles, run by the fitness check's claim-race lineup. */
+		AddSetting({
+			name = "test_claim_race",
+			description = "RESEARCH-ONLY test hook. Days the company waits after the claim check before its first source station, once a game, so a sibling that chose the same producer builds and checks its station first and only the second claim check (rail.nut ClaimBlocks) can settle the race. 0 (default): off.",
+			min_value = 0, max_value = 60,
+			easy_value = 0, medium_value = 0, hard_value = 0, custom_value = 0,
+			step_size = 1,
+			flags = CONFIG_NONE,
 		});
 	}
 }

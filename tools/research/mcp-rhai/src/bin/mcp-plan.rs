@@ -7,12 +7,23 @@
 //!        mcp-plan --track N [--yards N] ...   (price the N best rail lines of each list on the real map,
 //!                                               src/linecost.rs; --yards prices the N best freight yards)
 //!        mcp-plan --calibrate ...  (real against predicted profit per line; the panel stores the reading)
+//!        mcp-plan --for 0,6 ...   (plan for these companies: a freight line from a producer where any
+//!                                  other company has a rail station is left out, as the bot refuses
+//!                                  it; an empty list plans for a company not started yet; `claims`
+//!                                  says which producers and why, src/cargo.rs `rail_claims`)
 //!        mcp-plan --defaults   (print the default parameters)
 //!        mcp-plan --capture DIR ...   (also write every openttd:// read, envelope and all, with its sha256,
 //!                                      game tick and date, to DIR/capture.json; I0096) -- all at one
 //!                                      game tick when the server offers openttd.resources.read_many
 //!        mcp-plan --snapshot DIR ...  (replay: read every resource from a capture instead of a game,
 //!                                      refusing a file whose sha256 differs from the capture's)
+//!        mcp-plan --catalogue FILE ... (choose the kernels from this recorded AlgoGlyph catalogue,
+//!                                      {kernels, commit} as battlebrain reads one, instead of the
+//!                                      runner's own `flow -- kernels`)
+//!
+//! Every AlgoGlyph kernel the plan calls is chosen by capability from the catalogue (src/cargo.rs
+//! `Kernels`, the matcher of battlebrain_contract.rs); the answer's `kernels` holds the catalogue
+//! and the capability-match/v1 decision of every capability the plan resolved.
 use std::time::Duration;
 
 #[path = "../graph.rs"]
@@ -43,12 +54,11 @@ mod hub_algoglyph;
 mod battlebrain_contract;
 #[path = "../reads.rs"]
 mod reads;
-
-/// The game's resources a track plan reads, as hub_algoglyph assembles them (from/to added later).
-fn linecost_input(read: &dyn Fn(&str) -> Result<Option<serde_json::Value>, String>) -> Result<serde_json::Value, String> {
-    let ends = serde_json::json!({"from": {}, "to": {}});
-    hub_algoglyph::track_input(&ends, read)
-}
+#[path = "../plan_pipeline.rs"]
+mod plan_pipeline;
+// The line-pricing record and its solver label live with the pipeline that writes them.
+#[cfg(test)]
+use plan_pipeline::{line_costs, solver_of};
 
 /// Where resources come from: a panel's derived routes, an MCP server read directly through the
 /// token file `prismatic_mcp start` writes ({"agent_token","endpoint"}), for a stack without a panel,
@@ -332,6 +342,12 @@ fn mcp_rpc(endpoint: &str, token: &str, method: &str, params: serde_json::Value)
         .into_json().map_err(|e| e.to_string())
 }
 
+/// `--for`'s company ids: whole numbers separated by commas, none for a company not started yet.
+fn companies(text: &str) -> Result<Vec<i64>, String> {
+    text.split(',').map(str::trim).filter(|p| !p.is_empty())
+        .map(|p| p.parse::<i64>().map_err(|_| format!("{p} is no company id (ids separated by commas)"))).collect()
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let (mut panel, mut limit) = ("http://127.0.0.1:8800".to_string(), 20usize);
@@ -343,9 +359,12 @@ fn main() {
     let mut yards_n = 0usize;
     let mut calibrate_too = false;
     let (mut capture_dir, mut snapshot_dir): (Option<String>, Option<String>) = (None, None);
+    let mut catalogue: Option<String> = None;
+    let mut plan_for: Option<Vec<i64>> = None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--capture" => capture_dir = args.next(),
+            "--catalogue" => catalogue = args.next(),
             "--snapshot" => snapshot_dir = args.next(),
             "--panel" => panel = args.next().unwrap_or_default(),
             "--token" => token = args.next(),
@@ -354,13 +373,20 @@ fn main() {
             "--track" => track = args.next().and_then(|v| v.parse().ok()).unwrap_or(3),
             "--yards" => yards_n = args.next().and_then(|v| v.parse().ok()).unwrap_or(2),
             "--calibrate" => calibrate_too = true,
+            "--for" => match companies(&args.next().unwrap_or_default()) {
+                Ok(c) => plan_for = Some(c),
+                Err(e) => {
+                    eprintln!("mcp-plan: --for: {e}");
+                    std::process::exit(2);
+                }
+            },
             "--record" => {
                 eprintln!("mcp-plan: --record is gone (I0082): POST /api/calibration on a panel stores the reading as plan.calibration");
                 std::process::exit(2);
             }
             "--limit" => limit = args.next().and_then(|v| v.parse().ok()).unwrap_or(20),
             "-h" | "--help" => {
-                println!("usage: mcp-plan [--panel URL | --token FILE] [--limit N] [--params JSON] [--invest | --invest-inputs] [--track N [--yards N]] [--calibrate] [--capture DIR | --snapshot DIR] [--defaults]");
+                println!("usage: mcp-plan [--panel URL | --token FILE] [--limit N] [--params JSON] [--invest | --invest-inputs] [--track N [--yards N]] [--calibrate] [--for IDS] [--capture DIR | --snapshot DIR] [--catalogue FILE] [--defaults]");
                 return;
             }
             "--defaults" => {
@@ -375,7 +401,7 @@ fn main() {
                 }
             },
             _ => {
-                eprintln!("usage: mcp-plan [--panel URL | --token FILE] [--limit N] [--params JSON] [--invest | --invest-inputs] [--track N [--yards N]] [--calibrate] [--capture DIR | --snapshot DIR] [--defaults]");
+                eprintln!("usage: mcp-plan [--panel URL | --token FILE] [--limit N] [--params JSON] [--invest | --invest-inputs] [--track N [--yards N]] [--calibrate] [--for IDS] [--capture DIR | --snapshot DIR] [--catalogue FILE] [--defaults]");
                 std::process::exit(2);
             }
         }
@@ -392,6 +418,8 @@ fn main() {
         }
     }
     let source_kind = if snapshot_dir.is_some() { "capture" } else if token.is_some() { "mcp" } else { "panel" };
+    // The kernels of every run of the planner below: one catalogue, each capability matched once.
+    let kernels = catalogue.as_deref().map_or_else(cargo::Kernels::runner, cargo::Kernels::from_file);
     // One run of the planner on `src`; --capture's coherent path runs it more than once (`coherent`).
     let run = |src: &Source| -> Result<serde_json::Value, String> {
         reads::clear();
@@ -400,79 +428,16 @@ fn main() {
         if capture_dir.is_some() {
             capture_note("companies", &src.fetch("companies"));
         }
-        let towns = src.resource("towns")?;
-        let g = graph::derive_with_ways(&src.resource("map")?, &towns, &src.resource("stations")?, &src.resource("map/ways").unwrap_or(serde_json::Value::Null))?;
-        // Live vehicles when the game offers openttd://engines; the plan says so when it does not.
-        let engines = src.resource("engines").unwrap_or(serde_json::Value::Null);
-        // Construction costs follow the game's prices now (openttd://economy/prices) where it offers
-        // them; a parameter the caller set wins.
-        let prices = src.resource("economy/prices").unwrap_or(serde_json::Value::Null);
-        let params = plan::with_prices(&params, &prices);
-        let mut out = plan::plan(&towns, &g, limit, &params, &engines)?;
-        // Freight from the world graph's industries, and the portfolio over passengers and freight.
-        let world = src.resource("world/graph").unwrap_or(serde_json::Value::Null);
-        let freight = cargo::freight_pairs(&world, &engines, &out["params"], limit.max(10));
-        out["freight"] = serde_json::Value::Array(freight);
-        // Station sites for every rail candidate (freight and passengers), by the bot's own rule
-        // (src/sites.rs), so an executor builds the plan without a rule of its own.
-        let map = src.resource("map")?;
-        let pos = |v: &serde_json::Value| (v["x"].as_i64().unwrap_or(0), v["y"].as_i64().unwrap_or(0));
-        let add_sites = |c: &mut serde_json::Value| {
-            let (a, b) = if c.get("producer").is_some() { (pos(&c["producer"]), pos(&c["acceptor"])) } else { (pos(&c["a"]), pos(&c["b"])) };
-            c["stations"] = serde_json::json!({
-                "from": sites::site(&map, a.0, a.1, b.0, b.1, 3), "to": sites::site(&map, b.0, b.1, a.0, a.1, 3),
-                "rule": "axis toward the other end, buildable flat rectangle and exit tile, nearest site (as PrismaticAI rail.nut)"});
-        };
-        if let Some(arr) = out["freight"].as_array_mut() {
-            for c in arr.iter_mut().filter(|c| c["mode"] == "freight_rail") { add_sites(c); }
-        }
-        if let Some(arr) = out["by_mode"]["rail"].as_array_mut() { for c in arr.iter_mut() { add_sites(c); } }
-        // --calibrate: what the running lines really earn against what this plan predicts for the
-        // same towns or industries, per mode (src/calibrate.rs); `calibration.params` goes back in
-        // as --params for the next plan. Read before track pricing changes any score.
-        if calibrate_too {
-            let mut cands: Vec<serde_json::Value> = out["pairs"].as_array().cloned().unwrap_or_default();
-            cands.extend(out["freight"].as_array().cloned().unwrap_or_default());
-            out["calibration"] = calibrate::calibrate(&src.resource("vehicles")?, &src.resource("stations")?, &cands, calibrate::REACH_TILES);
-        }
-        // --track N: the N best rail lines of each list priced on the real map by AlgoGlyph's
-        // track-planning (src/linecost.rs) instead of distance x tile cost, before the portfolio.
-        if track > 0 {
-            let read = |r: &str| -> Result<Option<serde_json::Value>, String> { Ok(src.resource(r).ok()) };
-            let mut base = linecost_input(&read)?;
-            if let Some(o) = base.as_object_mut() { o.remove("from"); o.remove("to"); }
-            let stations = out["params"]["costs"]["rail_stations"].as_f64().unwrap_or(1480.0);
-            let rail_tile = out["params"]["costs"]["rail_tile"].as_f64().unwrap_or(100.0);
-            let mut log = Vec::new();
-            for list in ["freight", "rail"] {
-                let arr = if list == "freight" { out["freight"].as_array_mut() } else { out["by_mode"]["rail"].as_array_mut() };
-                if let Some(arr) = arr { log.extend(linecost::price(arr, &base, stations, rail_tile, track)); }
-            }
-            out["line_costs"] = serde_json::json!({"solver": "algoglyph track-planning on map, map/ways, map/terrain, economy/prices, bridges",
-                                                   "priced": log});
-            // --yards N: prove up to N transfer yards offline (src/yards.rs): the better line's route
-            // blocked, can the other still leave from a platform beside it?
-            if yards_n > 0 {
-                let mut lines: Vec<serde_json::Value> = out["freight"].as_array().cloned().unwrap_or_default();
-                lines.extend(out["by_mode"]["rail"].as_array().cloned().unwrap_or_default());
-                out["yards"] = serde_json::json!({"solver": "algoglyph track-planning, the better line's tiles blocked (src/yards.rs)",
-                                                  "pairs": yards::prove(&lines, &base, yards_n)});
-            }
-        }
-        let mut candidates: Vec<serde_json::Value> = Vec::new();
-        for (_, ps) in out["by_mode"].as_object().cloned().unwrap_or_default() {
-            for p in ps.as_array().cloned().unwrap_or_default() { candidates.push(p); }
-        }
-        candidates.extend(out["freight"].as_array().cloned().unwrap_or_default());
-        candidates.sort_by(|a, b| b["score"].as_f64().unwrap_or(0.0).total_cmp(&a["score"].as_f64().unwrap_or(0.0)));
-        out["portfolio"] = cargo::portfolio(&candidates, out["params"]["budget"].as_f64());
-        if invest_inputs { return Ok(invest::input(&out, &engines, &towns).unwrap_or(serde_json::Value::Null)); }
-        if invest_too { out["investment"] = invest::decide(&out, &engines, &towns); }
-        out["model"] = serde_json::json!("v4: v3 for passengers, freight pairs from the world graph's industries priced with each cargo's own payment rate and transit periods, and a portfolio chosen by knapsack within the budget");
+        let read = |name: &str| src.resource(name);
+        let opts = plan_pipeline::Options { limit, params: params.clone(), track, yards: yards_n,
+                                            calibrate: calibrate_too, invest: invest_too, invest_inputs, plan_for: plan_for.clone() };
+        let mut out = plan_pipeline::run(&read, &opts, &kernels)?;
+        if invest_inputs { return Ok(out); }
         // Which runner answered the kernel calls, only when the one-serve switch is on (I0086), so
         // the default answer stays as it was.
         if cargo::flow_serve::wanted() { out["algoglyph"] = cargo::flow_serve::summary(); }
         out["reads"] = reads::json();
+        out["kernels"] = kernels.record();
         Ok(out)
     };
     // How a capture's reads were taken: at one tick through read_many, or why not.
@@ -515,6 +480,32 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_line_costs_name_the_kernel_the_catalogue_matched_or_that_none_did() {
+        let k = cargo::testing::kernels(|_, _| Err(cargo::KernelFailure::Unset));
+        let _ = linecost::route(&k, &serde_json::json!({}), &serde_json::json!({}), &serde_json::json!({}), &[]);
+        let lc = line_costs(&k, vec![serde_json::json!({"candidate": 0})]);
+        assert_eq!(lc["capability"], "rail-line-price");
+        assert_eq!(lc["kernel"], "track-planning");
+        assert_eq!(lc["solver"], "algoglyph track-planning on map, map/ways, map/terrain, economy/prices, bridges");
+        assert_eq!(lc["priced"].as_array().unwrap().len(), 1);
+        let expired = cargo::testing::catalogue(|l| l.retain(|k| k["id"] != "track-planning"));
+        let k = cargo::testing::on(expired, |_, _| panic!("no kernel"));
+        let _ = linecost::route(&k, &serde_json::json!({}), &serde_json::json!({}), &serde_json::json!({}), &[]);
+        let lc = line_costs(&k, vec![]);
+        assert_eq!(lc["kernel"], serde_json::Value::Null);
+        assert_eq!(solver_of(&k, linecost::RAIL_LINE_PRICE), "no kernel (rail-line-price unmatched, see kernels)");
+        assert_eq!(k.record()["matches"][0]["refusal"]["code"], "kernel_expired");
+    }
+
+    /// --for: company ids separated by commas; an empty list is a company not started yet.
+    #[test]
+    fn for_names_the_companies_a_plan_is_for() {
+        assert_eq!(companies("0, 6,"), Ok(vec![0, 6]));
+        assert_eq!(companies(""), Ok(vec![]));
+        assert!(companies("0,x").unwrap_err().contains("x is no company id"));
+    }
 
     fn temp(tag: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("mcp-plan-capture-test-{tag}-{}", std::process::id()));
