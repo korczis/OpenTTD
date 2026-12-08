@@ -22,7 +22,10 @@
 //!                                                     the directive (planned_freight_only=1 + one fr_* slot)
 //!   battlebrain serve --directive <file> --port <p>   answer ONE loopback GET with it, then exit
 //!   battlebrain report <result.json>                  the derived summary (.md) of a result record
-//!   battlebrain rollback --company <id>               the directive back to the baseline (planned_freight_only=0)
+//!   battlebrain rollback --snapshot <record> --company <id> [--of <live directive>]
+//!                                                     the baseline back as a keyed LIVE decision of its
+//!                                                     own (planned_freight_only=0, every slot cleared),
+//!                                                     served and applied like any live decision
 //!   battlebrain catalogue --commit <sha> [--kernel <id> --engine <e>] < kernels.json
 //!                                                     the discovered catalogue's digest, from the
 //!                                                     runner's own `flow -- kernels` answer
@@ -65,6 +68,8 @@ fn refused(rs: &[bb::Refusal]) -> i32 {
     1
 }
 
+#[cfg(test)] #[path = "../battlebrain_regression.rs"] mod battlebrain_regression; // Phase 06 gate C1
+
 fn read_json(path: &str) -> Result<Value, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     serde_json::from_str(&text).map_err(|e| format!("{path}: not JSON: {e}"))
@@ -93,36 +98,6 @@ fn validate(path: &str) -> Value {
     }
 }
 
-
-/// Days since 1970-01-01 of a civil date, and back (Howard Hinnant's algorithm): the game calendar
-/// is the proleptic Gregorian one.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
-}
-
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
-}
-
-fn add_days(date: &str, days: i64) -> Option<String> {
-    let mut it = date.split('-').map(|p| p.parse::<i64>().ok());
-    let (y, m, d) = (it.next()??, it.next()??, it.next()??);
-    let (y, m, d) = civil_from_days(days_from_civil(y, m, d) + days);
-    Some(format!("{y:04}-{m:02}-{d:02}"))
-}
 
 /// A snapshot record from a capture `mcp-plan --capture` wrote: every captured file is read back
 /// and must still have its digest; the record's sources are those digests, its time the first read.
@@ -267,8 +242,8 @@ pub fn run(snapshot: &Value, plan: &Value, companies: &Value, company: i64, p: &
     if snapshot["scope"]["company"].as_i64() != Some(company) {
         return Err(refuse("scope_mismatch", format!("the snapshot is scoped to company {}, not {company}", snapshot["scope"]["company"])));
     }
-    let list = companies.pointer("/data/companies").or_else(|| companies.get("companies")).or_else(|| companies.get("data")).unwrap_or(companies);
-    let Some(co) = list.as_array().and_then(|a| a.iter().find(|c| c["id"].as_i64() == Some(company))) else {
+    let list = bb::company_list(companies);
+    let Some(co) = list.iter().find(|c| c["id"].as_i64() == Some(company)) else {
         return Err(refuse("unknown_company", format!("company {company} is not in the companies record")));
     };
     let snap_id = snapshot["id"].as_str().map(str::to_string).unwrap_or_else(|| bb::record_id(snapshot));
@@ -307,15 +282,21 @@ pub fn run(snapshot: &Value, plan: &Value, companies: &Value, company: i64, p: &
     }
     let max_age = snapshot.pointer("/body/max_age_days").and_then(Value::as_i64).unwrap_or(1);
     let date = at["date"].as_str().unwrap_or_default();
-    let valid_until = add_days(date, max_age).ok_or_else(|| refuse("invalid_input", format!("the snapshot date {date:?} is not a date")))?;
+    let valid_until = bb::add_days(date, max_age).ok_or_else(|| refuse("invalid_input", format!("the snapshot date {date:?} is not a date")))?;
     let key = format!("{}:{}:{}:freight-line", scope["instance"].as_str().unwrap_or_default(), company, date);
     let decision = bb::record("decision", "decided", &scope, &at, (bb::AUTHORITY, env!("CARGO_PKG_VERSION")), &derived, json!({
         "policy": {"id": policy::POLICY_ID, "version": policy::POLICY_VERSION, "params": p.to_json()},
         "goal": "next freight rail line (one fr_* slot) or HOLD", "snapshot": snap_id, "selected": ours_rec["id"],
         "rejected": rejected, "idempotency_key": key, "approval": "operator", "valid_until": valid_until}));
+    // The exact settings this decision authorises: the chosen line in slot 1, every other slot
+    // cleared (-1), and planned_freight_only=1 so the bot builds this line and plans none itself.
+    // The block names their digest; the executor recomputes it (I0117).
+    let settings = choice.selected.as_ref().map_or(String::new(), |l| {
+        format!("planned_freight_only=1,{p}from={},{p}to={},{p}cargo={},{}", l.producer, l.acceptor, l.cargo_id, bb::cleared_slots(2), p = bb::freight_slot_prefix(1))
+    });
     let block = json!({"schema": bb::DECISION_SCHEMA, "decision": decision["id"], "snapshot_digest": snapshot["body"]["digest"],
-        "idempotency_key": key, "policy": format!("{}@{}", policy::POLICY_ID, policy::POLICY_VERSION), "valid_until": valid_until,
-        "mode": if gate.is_some() { "live" } else { "shadow" }});
+        "snapshot_tick": at["tick"], "idempotency_key": key, "policy": format!("{}@{}", policy::POLICY_ID, policy::POLICY_VERSION), "valid_until": valid_until,
+        "settings_digest": bb::settings_digest(&settings), "mode": if gate.is_some() { "live" } else { "shadow" }});
     let mut records: Vec<Value> = base_rec.iter().cloned().collect();
     if base_rec.as_ref().map(|b| &b["id"]) != Some(&ours_rec["id"]) {
         records.push(ours_rec.clone());
@@ -344,8 +325,20 @@ pub fn run(snapshot: &Value, plan: &Value, companies: &Value, company: i64, p: &
                 (Some(f), Some(t)) => why.push(bb::Refusal::new("incoherent_snapshot", "body.window", format!("the snapshot spans {} ticks, more than the {} this run accepts", t - f, g.max_window_ticks))),
                 _ => why.push(bb::Refusal::new("incoherent_snapshot", "body.window", "the snapshot does not say which ticks it was read between")),
             }
+            if fallback {
+                why.push(bb::Refusal::new("fallback_solver", "metrics.portfolio_solver", format!("the planner's portfolio came from {solver:?}, not an AlgoGlyph kernel")));
+            }
+            if plan.pointer("/portfolio/kernel").map_or(true, Value::is_null) {
+                why.push(bb::Refusal::new("missing_kernel", "portfolio.kernel", "the planner names no kernel for its portfolio"));
+            }
             if !p.require_priced {
                 why.push(bb::Refusal::new("unpriced_policy", "params.require_priced", "a live decision needs require_priced: only a line track-planning priced may go live"));
+            }
+            // The snapshot is at most its own max_age_days old in game time, counted to the fresh read.
+            let age = companies.get("game_date").and_then(Value::as_str).and_then(|now| bb::days_between(snapshot["at"]["date"].as_str().unwrap_or_default(), now));
+            let max_age = snapshot.pointer("/body/max_age_days").and_then(Value::as_i64).unwrap_or(0);
+            if age.map_or(true, |a| a > max_age) {
+                why.push(bb::Refusal::new("stale_snapshot", "at.date", format!("the snapshot is {age:?} game days old at the fresh read, more than its {max_age}")));
             }
             let fresh = companies.get("game_tick").and_then(Value::as_u64);
             if fresh.map_or(true, |t| t < w["tick_to"].as_u64().unwrap_or(u64::MAX)) {
@@ -358,7 +351,7 @@ pub fn run(snapshot: &Value, plan: &Value, companies: &Value, company: i64, p: &
                 None => Value::Null,
                 // planned_freight_only=1 with the slot: the bot builds this line and plans none itself,
                 // so the line has one author (one approval batch for the operator).
-                Some(l) => json!({"company_id": company, "settings": format!("planned_freight_only=1,fr_from={},fr_to={},fr_cargo={}", l.producer, l.acceptor, l.cargo_id), "decision": block}),
+                Some(_) => json!({"company_id": company, "settings": settings, "decision": block}),
             }
         }
     };
@@ -446,7 +439,46 @@ pub fn report(rec: &Value) -> String {
 
 /// Answer exactly one GET on a loopback port with `body`, then return (`serve --once`): the
 /// directive leaves this process once, whoever asks.
-fn serve_once(port: u16, body: &str) -> Result<String, String> {
+/// The ledger of idempotency keys `serve` has handed out, one per line, kept across runs so the
+/// same live decision is never served twice: `$BATTLEBRAIN_STATE_DIR/served-keys`, else
+/// `$HOME/.local/state/battlebrain/served-keys`. Both must be absolute paths; a relative one would
+/// put the ledger wherever the command happens to run, so it is refused.
+fn served_ledger(state_dir: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> Result<std::path::PathBuf, String> {
+    let absolute = |p: std::path::PathBuf, what: &str| if p.is_absolute() { Ok(p) } else { Err(format!("{what} must be an absolute path, not {:?}", p)) };
+    match (state_dir, home) {
+        (Some(d), _) if !d.is_empty() => absolute(d.into(), "BATTLEBRAIN_STATE_DIR").map(|d| d.join("served-keys")),
+        (_, Some(h)) if !h.is_empty() => absolute(std::path::PathBuf::from(h), "HOME").map(|h| h.join(".local/state/battlebrain/served-keys")),
+        _ => Err("neither BATTLEBRAIN_STATE_DIR nor HOME is set, so the served-key ledger has no place".into()),
+    }
+}
+
+/// Refuse a key already served (checked before anything is bound).
+fn unserved_key(ledger: &std::path::Path, key: &str) -> Result<(), String> {
+    if key.is_empty() || key.contains('\n') {
+        return Err("a live directive needs a one-line idempotency key".into());
+    }
+    let seen = std::fs::read_to_string(ledger).unwrap_or_default();
+    if seen.lines().any(|l| l == key) {
+        return Err(format!("key {key:?} was served before ({}); a decision is served once", ledger.display()));
+    }
+    Ok(())
+}
+
+/// Record a key as served: called once a loopback GET has been accepted, before the answer is
+/// written, so a failed bind or a refused peer never burns it, and a key is never served unrecorded.
+fn record_key(ledger: &std::path::Path, key: &str) -> Result<(), String> {
+    use std::io::Write;
+    unserved_key(ledger, key)?;
+    if let Some(d) = ledger.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(ledger).map_err(|e| e.to_string())?;
+    writeln!(f, "{key}").map_err(|e| e.to_string())
+}
+
+/// Bind, accept one loopback GET, run `accepted` (it records the key; an error answers 503 and
+/// serves nothing), then answer with `body`.
+fn serve_once(port: u16, body: &str, accepted: impl FnOnce() -> Result<(), String>) -> Result<String, String> {
     use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("bind 127.0.0.1:{port}: {e}"))?;
     let (mut stream, peer) = listener.accept().map_err(|e| e.to_string())?;
@@ -456,9 +488,38 @@ fn serve_once(port: u16, body: &str) -> Result<String, String> {
     let mut line = String::new();
     BufReader::new(&stream).read_line(&mut line).map_err(|e| e.to_string())?;
     let ok = line.starts_with("GET ");
+    if ok {
+        if let Err(e) = accepted() {
+            let out = "{\"error\":\"the directive could not be recorded as served\"}";
+            let _ = write!(stream, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+            return Err(e);
+        }
+    }
     let (status, out) = if ok { ("200 OK", body.to_string()) } else { ("405 Method Not Allowed", "{\"error\":\"GET only\"}".to_string()) };
     write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len()).map_err(|e| e.to_string())?;
     if ok { Ok(line.trim().to_string()) } else { Err(format!("refused {}", line.trim())) }
+}
+
+/// `battlebrain rollback`: the snapshot record in `snapshot` (a bare record or a {"value": ...}
+/// fixture) and, with `of`, the live directive file whose decision is rolled back.
+fn rollback_from_files(snapshot: &str, company: i64, of: Option<&str>) -> Result<Value, Vec<bb::Refusal>> {
+    let unreadable = |e: String| vec![bb::Refusal::new("unreadable", "", e)];
+    let snap = read_json(snapshot).map_err(unreadable)?;
+    let snap = snap.get("value").cloned().unwrap_or(snap);
+    let block = match of {
+        Some(f) => Some(read_json(f).map_err(unreadable)?.get("decision").cloned()
+            .ok_or_else(|| vec![bb::Refusal::new("missing_field", "decision", format!("{f} carries no decision block to roll back"))])?),
+        None => None,
+    };
+    bb::rollback_directive(&snap, company, block.as_ref(), env!("CARGO_PKG_VERSION"))
+}
+
+/// `battlebrain serve`: refuse a key served before (checked before binding), then answer one
+/// loopback GET with the directive, recording its key once the GET is accepted.
+fn serve_directive(d: &Value, port: u16, ledger: &std::path::Path) -> Result<String, String> {
+    let key = d.pointer("/decision/idempotency_key").and_then(Value::as_str).unwrap_or_default().to_string();
+    unserved_key(ledger, &key)?;
+    serve_once(port, &d.to_string(), || record_key(ledger, &key))
 }
 
 /// `--catalogue <file>` on a run: attach the capability matches, or nothing without the flag.
@@ -580,7 +641,8 @@ fn main() {
         Some("serve") => {
             let flag = |name: &str| flag(&args, name);
             match (flag("--directive").map(|f| read_json(&f)), flag("--port").and_then(|p| p.parse::<u16>().ok())) {
-                (Some(Ok(d)), Some(port)) if d.get("company_id").is_some() => match serve_once(port, &d.to_string()) {
+                (Some(Ok(d)), Some(port)) if d.get("company_id").is_some() => match served_ledger(std::env::var_os("BATTLEBRAIN_STATE_DIR"), std::env::var_os("HOME"))
+                    .and_then(|ledger| serve_directive(&d, port, &ledger)) {
                     Ok(req) => {
                         println!("{}", json!({"ok": true, "served": req, "port": port}));
                         0
@@ -600,18 +662,25 @@ fn main() {
                 }
             }
         }
-        Some("rollback") => match flag(&args, "--company").and_then(|c| c.parse::<i64>().ok()) {
-            // Back to the verified baseline: the bot plans its own freight lines again. No decision
-            // block: it is an ordinary directive, approved by the operator like every change.
-            Some(id) => {
-                println!("{}", json!({"company_id": id, "settings": "planned_freight_only=0"}));
-                0
+        Some("rollback") => {
+            // Back to the verified baseline, as a keyed live decision of its own (I0117 round 2): a
+            // blockless directive would need an observation during the pull that serve never makes,
+            // and it would leave the slots set. Served and applied like any live decision.
+            let flag = |name: &str| flag(&args, name);
+            match (flag("--snapshot"), flag("--company").and_then(|c| c.parse::<i64>().ok())) {
+                (Some(snap), Some(id)) => match rollback_from_files(&snap, id, flag("--of").as_deref()) {
+                    Ok(out) => {
+                        println!("{}", serde_json::to_string_pretty(&out).expect("serialises"));
+                        0
+                    }
+                    Err(rs) => refused(&rs),
+                },
+                _ => {
+                    eprintln!("battlebrain rollback --snapshot <record> --company <id> [--of <the live directive rolled back>]");
+                    2
+                }
             }
-            None => {
-                eprintln!("battlebrain rollback --company <id>");
-                2
-            }
-        },
+        }
         Some("shadow") => {
             let flag = |name: &str| flag(&args, name);
             let files = (flag("--snapshot"), flag("--plan"), flag("--companies"), flag("--company").and_then(|c| c.parse::<i64>().ok()));
@@ -678,7 +747,7 @@ fn main() {
                     if let Err(rs) = bb::validate_record(&snap).and_then(|k| if k == "snapshot" { Ok(()) } else { Err(vec![bb::Refusal::new("not_a_snapshot", "type", format!("--snapshot is a {k} record"))]) }) {
                         std::process::exit(refused(&rs));
                     }
-                    let until = add_days(snap["at"]["date"].as_str().unwrap_or_default(), snap["body"]["max_age_days"].as_i64().unwrap_or(1)).unwrap_or_default();
+                    let until = bb::add_days(snap["at"]["date"].as_str().unwrap_or_default(), snap["body"]["max_age_days"].as_i64().unwrap_or(1)).unwrap_or_default();
                     let recs: Vec<Value> = matches.iter().map(|m| bb::match_record(m, &snap["scope"], &snap["at"], &[snap["id"].clone()], &until)).collect();
                     let errs: Vec<bb::Refusal> = recs.iter().filter_map(|r| bb::validate_record(r).err()).flatten().collect();
                     if !errs.is_empty() {
@@ -806,11 +875,19 @@ mod tests {
         snap["id"] = json!(bb::record_id(&snap));
         let mut fresh = fx("shadow/companies.json");
         fresh["game_tick"] = json!(74100);
+        fresh["game_date"] = json!("1961-01-02");
+        let mut old = fresh.clone();
+        old["game_date"] = json!("1961-03-01");
+        let e = run(&snap, &fx("shadow/plan.json"), &old, 1, &p, Some(&LiveGate { max_window_ticks: 0 })).unwrap_err();
+        assert!(e.iter().any(|r| r.code == "stale_snapshot"), "{e:?}");
         let out = run(&snap, &fx("shadow/plan.json"), &fresh, 1, &p, Some(&LiveGate { max_window_ticks: 0 })).unwrap();
         assert_eq!(out["mode"], "live");
         assert_eq!(out["directive_block"]["mode"], "live");
         assert_eq!(out["directive"]["company_id"], 1);
-        assert_eq!(out["directive"]["settings"], "planned_freight_only=1,fr_from=13,fr_to=32,fr_cargo=1");
+        let settings = out["directive"]["settings"].as_str().unwrap();
+        assert!(settings.starts_with("planned_freight_only=1,fr_from=13,fr_to=32,fr_cargo=1,fr2_from=-1,"), "{settings}");
+        assert!(settings.ends_with(",fr16_from=-1"));
+        assert_eq!(out["directive"]["decision"]["settings_digest"], json!(bb::settings_digest(settings)));
         assert_eq!(out["directive"]["decision"], out["directive_block"]);
         assert!(bb::validate_decision_block(&out["directive"]["decision"]).is_ok());
         // Each gate refuses on its own.
@@ -826,9 +903,158 @@ mod tests {
     }
 
     #[test]
+    fn a_served_key_is_never_served_again() {
+        let dir = std::env::temp_dir().join(format!("battlebrain-ledger-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ledger = dir.join("served-keys");
+        assert!(unserved_key(&ledger, "coplay:0:1963-03-01:freight-line").is_ok());
+        assert!(record_key(&ledger, "coplay:0:1963-03-01:freight-line").is_ok());
+        assert!(unserved_key(&ledger, "coplay:0:1963-03-01:freight-line").unwrap_err().contains("served before"));
+        assert!(record_key(&ledger, "coplay:0:1963-03-01:freight-line").unwrap_err().contains("served before"));
+        assert!(record_key(&ledger, "another").is_ok());
+        assert!(unserved_key(&ledger, "").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_ledger_lives_at_an_absolute_path_or_nowhere() {
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        assert_eq!(served_ledger(os("/var/bb"), os("/home/x")).unwrap(), Path::new("/var/bb/served-keys"));
+        assert_eq!(served_ledger(None, os("/home/x")).unwrap(), Path::new("/home/x/.local/state/battlebrain/served-keys"));
+        assert_eq!(served_ledger(os(""), os("/home/x")).unwrap(), Path::new("/home/x/.local/state/battlebrain/served-keys"), "an empty dir is unset");
+        assert!(served_ledger(os("state"), os("/home/x")).unwrap_err().contains("BATTLEBRAIN_STATE_DIR must be an absolute path"));
+        assert!(served_ledger(None, os("rel")).unwrap_err().contains("HOME must be an absolute path"));
+        assert!(served_ledger(None, None).is_err());
+        assert!(served_ledger(None, os("")).is_err());
+    }
+
+    #[test]
+    fn a_key_is_recorded_only_once_a_get_is_accepted() {
+        let dir = std::env::temp_dir().join(format!("battlebrain-accept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ledger = dir.join("served-keys");
+        // A port that cannot be bound (taken here) burns no key.
+        let taken = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = taken.local_addr().unwrap().port();
+        assert!(serve_once(port, "{}", || record_key(&ledger, "k:rollback")).unwrap_err().starts_with("bind"));
+        assert!(unserved_key(&ledger, "k:rollback").is_ok(), "a failed bind burns no key");
+        drop(taken);
+        // An accepted GET records it before the answer.
+        let port = 38_000 + (std::process::id() % 1000) as u16;
+        let l2 = ledger.clone();
+        let t = std::thread::spawn(move || serve_once(port, "{\"company_id\":1}", || record_key(&l2, "k:rollback")));
+        let body = (0..50).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            ureq::get(&format!("http://127.0.0.1:{port}/")).call().ok().and_then(|r| r.into_string().ok())
+        });
+        assert_eq!(body.as_deref(), Some("{\"company_id\":1}"));
+        assert!(t.join().unwrap().is_ok());
+        assert!(unserved_key(&ledger, "k:rollback").unwrap_err().contains("served before"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rollback_is_read_from_its_files_and_served_once_by_its_key() {
+        let dir = std::env::temp_dir().join(format!("battlebrain-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let snap = Path::new(env!("CARGO_MANIFEST_DIR")).join("../schema/fixtures/battlebrain/valid/snapshot.json");
+        let snap = snap.to_str().unwrap();
+        let out = rollback_from_files(snap, 1, None).unwrap();
+        let of = dir.join("live.json");
+        std::fs::write(&of, out["directive"].to_string()).unwrap();
+        let again = rollback_from_files(snap, 1, Some(of.to_str().unwrap())).unwrap();
+        assert!(again["directive"]["decision"]["idempotency_key"].as_str().unwrap().ends_with(":rollback:rollback"));
+        std::fs::write(&of, "{}").unwrap();
+        assert_eq!(rollback_from_files(snap, 1, Some(of.to_str().unwrap())).unwrap_err()[0].code, "missing_field");
+        assert_eq!(rollback_from_files("/nonexistent/snapshot.json", 1, None).unwrap_err()[0].code, "unreadable");
+        assert_eq!(rollback_from_files(snap, 1, Some("/nonexistent/live.json")).unwrap_err()[0].code, "unreadable");
+        // Served once: the second serve is refused before anything is bound.
+        let ledger = dir.join("served-keys");
+        let d = out["directive"].clone();
+        let port = 37_000 + (std::process::id() % 1000) as u16;
+        let (d2, l2) = (d.clone(), ledger.clone());
+        let t = std::thread::spawn(move || serve_directive(&d2, port, &l2));
+        let body = (0..50).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            ureq::get(&format!("http://127.0.0.1:{port}/")).call().ok().and_then(|r| r.into_json::<Value>().ok())
+        });
+        assert_eq!(body.as_ref(), Some(&d));
+        assert!(t.join().unwrap().is_ok());
+        assert!(serve_directive(&d, port, &ledger).unwrap_err().contains("served before"));
+        // A GET whose key cannot be recorded is answered 503 and serves nothing.
+        let port = port + 1;
+        let t = std::thread::spawn(move || serve_once(port, "{\"company_id\":1}", || Err("disk full".into())));
+        let status = (0..50).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            match ureq::get(&format!("http://127.0.0.1:{port}/")).call() {
+                Err(ureq::Error::Status(code, _)) => Some(code),
+                Ok(r) => Some(r.status()),
+                Err(_) => None,
+            }
+        });
+        assert_eq!(status, Some(503));
+        assert_eq!(t.join().unwrap().unwrap_err(), "disk full");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rollback_is_a_keyed_live_decision_that_clears_every_slot() {
+        let (snap, _) = live_inputs();
+        let p = policy::Params { margin: 0.2, reserve: 25_000, require_priced: true };
+        let mut fresh = fx("shadow/companies.json");
+        fresh["game_tick"] = json!(74100);
+        fresh["game_date"] = json!("1961-01-02");
+        let live = run(&snap, &fx("shadow/plan.json"), &fresh, 1, &p, Some(&LiveGate { max_window_ticks: 0 })).unwrap();
+        let prior = &live["directive"]["decision"];
+        let out = bb::rollback_directive(&snap, 1, Some(prior), "test").unwrap();
+        let d = &out["directive"];
+        let block = &d["decision"];
+        assert_eq!(d["company_id"], 1);
+        let settings = d["settings"].as_str().unwrap();
+        assert!(settings.starts_with("planned_freight_only=0,fr_from=-1,fr2_from=-1,"), "{settings}");
+        assert!(settings.ends_with(&format!("{}from=-1", bb::freight_slot_prefix(bb::FREIGHT_SLOTS))));
+        assert_eq!(block["mode"], "live");
+        assert_eq!(block["idempotency_key"], json!(format!("{}:rollback", prior["idempotency_key"].as_str().unwrap())));
+        assert_eq!(block["settings_digest"], json!(bb::settings_digest(settings)));
+        assert_eq!(block["snapshot_tick"], snap["at"]["tick"]);
+        assert!(bb::validate_decision_block(block).is_ok());
+        for r in out["records"].as_array().unwrap() {
+            assert!(bb::validate_record(r).is_ok(), "{r}");
+        }
+        let dec = &out["records"][1];
+        assert!(dec["derived_from"].as_array().unwrap().contains(&prior["decision"]), "the rollback names the decision it reverses");
+        assert_eq!(dec["body"]["policy"]["params"]["rolls_back"], prior["decision"]);
+        // Without --of it is keyed by the snapshot; a shadow block is never rolled back.
+        let own = bb::rollback_directive(&snap, 1, None, "test").unwrap();
+        assert!(own["directive"]["decision"]["idempotency_key"].as_str().unwrap().ends_with(":rollback"));
+        let mut shadow = prior.clone();
+        shadow["mode"] = json!("shadow");
+        assert_eq!(bb::rollback_directive(&snap, 1, Some(&shadow), "test").unwrap_err()[0].code, "not_live");
+        assert_eq!(bb::rollback_directive(&snap, 2, None, "test").unwrap_err()[0].code, "scope_mismatch");
+    }
+
+    #[test]
+    fn a_live_decision_refuses_a_fallback_solver_or_no_kernel() {
+        let p = policy::Params { margin: 0.2, reserve: 25_000, require_priced: true };
+        let mut snap = fx("valid/snapshot.json");
+        snap["body"]["window"] = json!({"tick_from": 74000, "tick_to": 74000, "coherent": true});
+        snap.as_object_mut().unwrap().remove("id");
+        snap["id"] = json!(bb::record_id(&snap));
+        let mut fresh = fx("shadow/companies.json");
+        fresh["game_tick"] = json!(74100);
+        fresh["game_date"] = json!("1961-01-02");
+        let mut plan = fx("shadow/plan.json");
+        plan["portfolio"]["solver"] = json!("builtin knapsack (MCP_ALGOGLYPH_DIR not set or the runner refused)");
+        plan["portfolio"]["kernel"] = Value::Null;
+        let e = run(&snap, &plan, &fresh, 1, &p, Some(&LiveGate { max_window_ticks: 0 })).unwrap_err();
+        assert!(e.iter().any(|r| r.code == "fallback_solver") && e.iter().any(|r| r.code == "missing_kernel"), "{e:?}");
+    }
+
+    #[test]
     fn a_directive_is_served_once_on_loopback_and_never_twice() {
         let port = 39_000 + (std::process::id() % 1000) as u16;
-        let t = std::thread::spawn(move || serve_once(port, "{\"company_id\":1}"));
+        let t = std::thread::spawn(move || serve_once(port, "{\"company_id\":1}", || Ok(())));
         let body = (0..50).find_map(|_| {
             std::thread::sleep(std::time::Duration::from_millis(20));
             ureq::get(&format!("http://127.0.0.1:{port}/")).call().ok().and_then(|r| r.into_string().ok())
@@ -866,6 +1092,8 @@ mod tests {
         snap["id"] = json!(bb::record_id(&snap));
         let mut fresh = fx("shadow/companies.json");
         fresh["game_tick"] = json!(74100);
+        // A live run measures the snapshot's age against the fresh read's game date.
+        fresh["game_date"] = json!("1961-01-02");
         (snap, fresh)
     }
 
@@ -902,7 +1130,9 @@ mod tests {
         let live = || run(&snap, &plan, &fresh, 1, &p, Some(&gate)).unwrap();
         let mut ok = live();
         attach_capabilities(&mut ok, &plan, &real_catalogue()).unwrap();
-        assert_eq!(ok["directive"]["settings"], "planned_freight_only=1,fr_from=13,fr_to=32,fr_cargo=1");
+        // A live directive sets its one line and clears every other freight slot.
+        let settings = ok["directive"]["settings"].as_str().unwrap();
+        assert!(settings.starts_with("planned_freight_only=1,fr_from=13,fr_to=32,fr_cargo=1,fr2_from=-1,"), "{settings}");
         // The runner no longer lists track-planning: nothing may price the line.
         let (k, commit) = {
             let v: Value = serde_json::from_str(&std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../schema/fixtures/battlebrain/catalogue.json")).unwrap()).unwrap();
@@ -912,11 +1142,16 @@ mod tests {
         let e = attach_capabilities(&mut live(), &plan, &expired).unwrap_err();
         assert_eq!((e[0].code, e[0].path.as_str()), ("capability_unmatched", "rail-line-price"));
         assert!(e[0].message.starts_with("kernel_expired"));
-        // The planner fell back to its built-in knapsack: not the catalogue's kernel.
+        // The planner fell back to its built-in knapsack: a live run refuses it before any match.
         let mut builtin = plan.clone();
         builtin["portfolio"]["kernel"] = Value::Null;
-        let out = run(&snap, &builtin, &fresh, 1, &p, Some(&gate)).unwrap();
-        let e = attach_capabilities(&mut out.clone(), &builtin, &real_catalogue()).unwrap_err();
+        let e = run(&snap, &builtin, &fresh, 1, &p, Some(&gate)).unwrap_err();
+        assert!(e.iter().any(|r| r.code == "missing_kernel"), "{e:?}");
+        // The planner named another kernel than the catalogue's match.
+        let mut other = plan.clone();
+        other["portfolio"]["kernel"]["id"] = json!("simplex-method");
+        let out = run(&snap, &other, &fresh, 1, &p, Some(&gate)).unwrap();
+        let e = attach_capabilities(&mut out.clone(), &other, &real_catalogue()).unwrap_err();
         assert_eq!(e[0].code, "capability_mismatch");
         // In shadow the same disagreement is recorded, not refused.
         let mut sh = shadow_on(&builtin).unwrap();
@@ -952,9 +1187,9 @@ mod tests {
 
     #[test]
     fn game_dates_add_days_on_the_gregorian_calendar() {
-        assert_eq!(add_days("1961-01-01", 31).as_deref(), Some("1961-02-01"));
-        assert_eq!(add_days("1960-02-28", 1).as_deref(), Some("1960-02-29"));
-        assert_eq!(add_days("1961-12-31", 1).as_deref(), Some("1962-01-01"));
-        assert_eq!(add_days("x", 1), None);
+        assert_eq!(bb::add_days("1961-01-01", 31).as_deref(), Some("1961-02-01"));
+        assert_eq!(bb::add_days("1960-02-28", 1).as_deref(), Some("1960-02-29"));
+        assert_eq!(bb::add_days("1961-12-31", 1).as_deref(), Some("1962-01-01"));
+        assert_eq!(bb::add_days("x", 1), None);
     }
 }
