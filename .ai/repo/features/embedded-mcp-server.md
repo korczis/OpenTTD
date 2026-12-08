@@ -56,17 +56,17 @@ repeats it.
 
 `stable`, graded 2026-11-25 against [the levels](README.md#maturity-levels).
 
-- **shipped**: the option `cmake/Options.cmake:66:OPTION_PRISMATIC_MCP_SERVER`; an approval binds
+- **shipped**: the option `cmake/Options.cmake:OPTION_PRISMATIC_MCP_SERVER@RESEARCH-ONLY`; an approval binds
   the tool and its canonical arguments, not only their digest
-  (`src/prismatic_mcp/prismatic_mcp_detail.h:204:canonical_args`,
-  `src/prismatic_mcp/prismatic_mcp_detail.h:214:ClassifySubmit`; I0023); the approved mutation is
-  posted through the command system (`src/prismatic_mcp/prismatic_mcp_server.cpp:1073:Post`); a
-  company-scoped tool, `src/prismatic_mcp/prismatic_mcp_ai.cpp:354:set_setting`.
+  (`src/prismatic_mcp/prismatic_mcp_detail.h:canonical_args@std::string canonical_args`,
+  `src/prismatic_mcp/prismatic_mcp_detail.h:ClassifySubmit`; I0023); the approved mutation is
+  posted through the command system (`src/prismatic_mcp/prismatic_mcp_server.cpp:Post@Commands::Pause`); a
+  company-scoped tool, `src/prismatic_mcp/prismatic_mcp_ai.cpp:set_setting@name`.
 - **tested**: the approval state machine case
-  `src/tests/test_prismatic_mcp.cpp:1049:TEST_CASE` (submit, approve, execute once, refuse replay,
+  `src/tests/test_prismatic_mcp.cpp:TEST_CASE@state` (submit, approve, execute once, refuse replay,
   changed arguments and another tool), with the other `[prismatic_mcp]` cases of
   `src/tests/test_prismatic_mcp.cpp`.
-- **gated**: the research tier `tools/gate.sh:716:cmd_research` runs them
-  (`tools/gate.sh:750:openttd_test`) when the server is built; `tools/gate.sh change` names that tier
+- **gated**: the research tier `tools/gate.sh:cmd_research@cmd_research()` runs them
+  (`tools/gate.sh:openttd_test@echo`) when the server is built; `tools/gate.sh change` names that tier
   for a change to research-gated code.
 - **documented**: `research/prismatic-mcp/README.md`.

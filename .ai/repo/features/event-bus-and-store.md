@@ -53,14 +53,14 @@ line profit or payback from the store yet. Their events name the live-only fallb
 
 `stable`, graded 2026-11-25 against [the levels](README.md#maturity-levels).
 
-- **shipped**: the ZeroMQ PUB socket `tools/research/mcp-rhai/src/bus_sinks.rs:421:PubSocket`, the
-  sinks a panel opens (`tools/research/mcp-rhai/src/bus_sinks.rs:483:open`) and the read-only query
-  path (`tools/research/mcp-rhai/src/bus_sinks.rs:598:query`), compiled into the panel
-  (`tools/research/mcp-rhai/src/bin/mcp-panel.rs:18:bus_sinks`) and the hub
-  (`tools/research/mcp-rhai/src/bin/mcp-hub.rs:39:bus_sinks`).
-- **tested**: `tools/research/mcp-rhai/src/bus_sinks.rs:719:events_and_samples_go_into_duckdb_and_come_back_by_query`,
-  `tools/research/mcp-rhai/src/bus_sinks.rs:686:only_one_read_only_statement_passes_the_guard`
+- **shipped**: the ZeroMQ PUB socket `tools/research/mcp-rhai/src/bus_sinks.rs:PubSocket`, the
+  sinks a panel opens (`tools/research/mcp-rhai/src/bus_sinks.rs:open@bus_port`) and the read-only query
+  path (`tools/research/mcp-rhai/src/bus_sinks.rs:query@sinks`), compiled into the panel
+  (`tools/research/mcp-rhai/src/bin/mcp-panel.rs:bus_sinks@../bus_sinks.rs`) and the hub
+  (`tools/research/mcp-rhai/src/bin/mcp-hub.rs:bus_sinks@../bus_sinks.rs`).
+- **tested**: `tools/research/mcp-rhai/src/bus_sinks.rs:events_and_samples_go_into_duckdb_and_come_back_by_query`,
+  `tools/research/mcp-rhai/src/bus_sinks.rs:only_one_read_only_statement_passes_the_guard`
   and the other cases of that module's tests.
 - **gated**: CI's Research Rust tests run `cargo test --bin mcp-panel`
-  (`.github/workflows/research-rust.yml:190-191:cargo`) on every pull request that touches the crate.
+  (`.github/workflows/research-rust.yml:cargo@cargo test --release --locked`) on every pull request that touches the crate.
 - **documented**: `research/mcp-control.md`.

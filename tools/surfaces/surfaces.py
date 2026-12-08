@@ -45,6 +45,7 @@ sys.dont_write_bytecode = True  # no __pycache__ beside the sources, which the n
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import findings  # noqa: E402 - the open-findings region's generator, a module of its own
 import maturity  # noqa: E402 - the feature records' maturity levels, a module of its own
+import merge_regions  # noqa: E402 - the merge driver for derived regions
 
 EXIT_OK, EXIT_USAGE, EXIT_FINDINGS, EXIT_DRIFT = 0, 2, 10, 11
 HERE = Path(__file__).resolve().parent
@@ -2443,6 +2444,11 @@ def main(argv: list[str]) -> int:
     os.chdir(root)
     cfg = load_config(root)
     generated: list[Finding] = []
+    if args.cmd == "sync" and not merge_regions.installed(root):
+        # A clone that regenerates also merges master; the driver that keeps derived text out of
+        # merge conflicts is declared per clone, by its owner (config shared by every worktree).
+        print("surfaces sync: this clone merges derived regions as plain text; declare the merge "
+              "driver once: python3 -B tools/surfaces/merge_regions.py --install", file=sys.stderr)
     if args.cmd == "sync":  # generators first: they may write documents the regions then read
         generated = run_generators(root, cfg, "check" if args.check else "sync")
     repo = load_repo(root)

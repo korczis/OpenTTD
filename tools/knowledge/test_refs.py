@@ -212,16 +212,18 @@ class RefsTest(unittest.TestCase):
         self.write("src/net/server.cpp", "// header\nvoid Server::Accept() {}\nvoid Server::Reject() {}\n")
 
     def test_an_anchored_line_must_hold_its_symbol(self) -> None:
+        # Outside --strict-lines an anchored line is still accepted while it holds its symbol.
         self.write_server()
         self.write("research/matrix.md", self.MATRIX)
-        code, out = self.run_cli("check", "--pathspec", "research/matrix.md", "--strict-lines")
+        code, out = self.run_cli("check", "--pathspec", "research/matrix.md")
         self.assertEqual(code, 0, out)
         self.assertIn("2 reference(s) in 1 record(s), 0 failure(s)", out)
-        # The symbol moved down a line: named with where it is now.
+        # The symbol moved down a line: named with where it is now and the line-free citation.
         self.write("src/net/server.cpp", "// header\n// moved\nvoid Server::Accept() {}\nvoid Server::Reject() {}\n")
         code, out = self.run_cli("check", "--pathspec", "research/matrix.md")
         self.assertEqual(code, 1, out)
-        self.assertIn("src/net/server.cpp:2:Accept does not hold 'Accept' there; it is on line 3", out)
+        self.assertIn("src/net/server.cpp:2:Accept does not hold 'Accept' there; it is on line 3 "
+                      "(--fix-lines rewrites it as src/net/server.cpp:Accept)", out)
         self.assertIn("src/net/server.cpp:1-3:Server::Reject does not hold 'Reject' there; it is on line 4", out)
         self.assertIn("2 failure(s)", out)
         # Gone altogether: no line to move to.
@@ -230,83 +232,134 @@ class RefsTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("src/net/server.cpp:2:Accept does not contain 'Accept'", out)
         self.assertIn("src/net/server.cpp:1-3:Server::Reject does not contain 'Reject'", out)
-
-    def test_an_anchored_line_past_the_end_is_named_with_its_symbol(self) -> None:
-        self.write_server()
-        self.write("research/matrix.md", "`src/net/server.cpp:40:Accept` and `src/net/server.cpp:9:Gone`\n")
-        code, out = self.run_cli("check", "--pathspec", "research/matrix.md")
-        self.assertEqual(code, 1)
-        self.assertIn("src/net/server.cpp:40:Accept does not hold 'Accept' there; it is on line 2", out)
-        self.assertIn("src/net/server.cpp:9:Gone does not contain 'Gone'", out)
+        # Two calls and no declaration: nothing names one of them without guessing.
+        self.write("src/net/server.cpp", "x\nAccept();\nx\nx\nAccept();\n")
+        self.write("research/matrix.md", "`src/net/server.cpp:3:Accept`\n")
+        _, out = self.run_cli("check", "--pathspec", "research/matrix.md")
+        self.assertIn("it is on line 2, 5 (ambiguous: edit the citation)", out)
 
     def test_many_occurrences_are_listed_five_at_most(self) -> None:
         self.write("src/net/server.cpp", "x\n" + "Accept\n" * 7)
-        self.write("research/matrix.md", "`src/net/server.cpp:1:Accept`\n")
+        self.write("research/matrix.md", "`src/net/server.cpp:1:Accept` `src/net/server.cpp:Accept`\n")
         code, out = self.run_cli("check", "--pathspec", "research/matrix.md")
         self.assertEqual(code, 1)
         self.assertIn("it is on line 2, 3, 4, 5, 6 ...", out)
+        _, out = self.run_cli("check", "--pathspec", "research/matrix.md", "--strict-lines")
+        self.assertIn("src/net/server.cpp:Accept names 7 lines (2, 3, 4, 5, 6 ...)", out)
 
-    def test_strict_lines_refuses_a_bare_line_number(self) -> None:
+    def test_strict_lines_refuses_every_line_number(self) -> None:
         self.write_server()
-        self.write("research/matrix.md", "`src/net/server.cpp:2` and `src/net/server.cpp:7-9`\n")
+        self.write("research/matrix.md", "`src/net/server.cpp:2` `src/net/server.cpp:7-9` "
+                                         "`src/net/server.cpp:2:Accept`\n")
         code, out = self.run_cli("check", "--pathspec", "research/matrix.md")
-        self.assertEqual(code, 0, out)  # without the flag only the file is checked, as before
+        self.assertEqual(code, 0, out)  # without the flag a bare line checks only the file
         code, out = self.run_cli("check", "--pathspec", "research/matrix.md", "--strict-lines")
         self.assertEqual(code, 1)
-        self.assertIn("src/net/server.cpp:2 cites a line with no anchor", out)
-        self.assertIn("src/net/server.cpp:7-9 has 3 line(s), so line 7-9 does not exist", out)
-        self.write("research/matrix.md", "`src/net/server.cpp:5`\n")
-        _, out = self.run_cli("check", "--pathspec", "research/matrix.md", "--strict-lines")
-        self.assertIn("so line 5 does not exist", out)
+        self.assertIn("src/net/server.cpp:2 cites a line number, which moves with every edit above "
+                      "it (cite path:Symbol, or path:Symbol@text with a text only that line holds)", out)
+        self.assertIn("src/net/server.cpp:7-9 cites a line number", out)
+        self.assertIn("src/net/server.cpp:2:Accept cites a line number, which moves with every edit "
+                      "above it (--fix-lines rewrites it as src/net/server.cpp:Accept)", out)
+        self.assertIn("3 failure(s)", out)
 
-    def test_fix_lines_moves_each_citation_to_its_symbol_and_keeps_the_rest(self) -> None:
+    def test_a_symbol_citation_names_one_line_wherever_the_code_moves(self) -> None:
+        self.write("tools/x.rs", "fn other() { portfolio(1) }\n\npub fn portfolio(c: u8) -> u8 {\n    c\n}\n")
+        self.write("tools/y.nut", 'x = kernel("bayes-update", 1);\ny = kernel("pert-monte-carlo", 2);\n')
+        self.write("src/net/server.cpp", "void Client::Accept() {}\nvoid Server::Accept() {}\n")
+        matrix = ("| a | `tools/x.rs:portfolio` `tools/y.nut:kernel@pert-monte-carlo` |\n"
+                  "| b | `src/net/server.cpp:Server::Accept` `src/net/server.cpp:Accept()` |\n")
+        self.write("research/matrix.md", matrix)
+        code, out = self.run_cli("check", "--pathspec", "research/matrix.md", "--strict-lines")
+        self.assertEqual(code, 1, out)
+        # Two declarations and no qualifier: ambiguous. The qualified one is named.
+        self.assertIn("src/net/server.cpp:Accept() names 2 lines (1, 2)", out)
+        self.assertIn("1 failure(s)", out)
+        code, out = self.run_cli("locate", "--pathspec", "research/matrix.md")
+        self.assertEqual(code, 1)
+        self.assertIn("research/matrix.md:1: tools/x.rs:portfolio -> tools/x.rs:3", out)
+        self.assertIn("tools/y.nut:kernel@pert-monte-carlo -> tools/y.nut:2", out)
+        self.assertIn("src/net/server.cpp:Server::Accept -> src/net/server.cpp:2", out)
+        self.assertIn("src/net/server.cpp:Accept() -> ? (names 2 lines (1, 2)", out)
+        # Lines move above every cited symbol: the document and its check do not change.
+        self.write("src/net/server.cpp", "// a\n// b\nvoid Client::Accept() {}\nvoid Server::Accept() {}\n")
+        self.write("tools/x.rs", "// moved\n" * 40 + (self.root / "tools/x.rs").read_text())
+        self.write("research/matrix.md", matrix.replace(" `src/net/server.cpp:Accept()`", ""))
+        code, out = self.run_cli("check", "--pathspec", "research/matrix.md", "--strict-lines", "--fix-lines")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("REWROTE", out)
+        _, out = self.run_cli("locate", "--pathspec", "research/matrix.md")
+        self.assertIn("tools/x.rs:portfolio -> tools/x.rs:43", out)
+        # A text no line holds beside its symbol, and a symbol that is gone.
+        self.write("research/matrix.md", "`tools/y.nut:kernel@knapsack` `tools/y.nut:Gone`\n")
+        code, out = self.run_cli("check", "--pathspec", "research/matrix.md")
+        self.assertEqual(code, 1)
+        self.assertIn("tools/y.nut:kernel@knapsack has no line that holds both 'kernel' and 'knapsack'", out)
+        self.assertIn("tools/y.nut:Gone does not contain 'Gone'", out)
+        code, out = self.run_cli("locate", "--pathspec", "research/matrix.md")
+        self.assertIn("tools/y.nut:Gone -> ? (does not contain 'Gone')", out)
+
+    def test_a_citation_that_does_not_parse_fails_only_when_strict(self) -> None:
+        self.write_server()
+        self.write("research/matrix.md", "`src/net/server.cpp:Accept@` `src/net/server.cpp:12:` "
+                                         "`src/net/gone.cpp:12:` `docs:not-a-path`\n")
+        code, out = self.run_cli("check", "--pathspec", "research/matrix.md")
+        self.assertEqual(code, 0, out)
+        code, out = self.run_cli("check", "--pathspec", "research/matrix.md", "--strict-lines")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL research/matrix.md:1: src/net/server.cpp:Accept@ cites a tracked file but "
+                      "does not parse as path:Symbol or path:Symbol@text", out)
+        self.assertIn("src/net/server.cpp:12: cites a tracked file but does not parse", out)
+        self.assertNotIn("gone.cpp", out)  # not a tracked file: not a citation of one
+        self.assertIn("2 failure(s)", out)
+
+    def test_fix_lines_rewrites_each_citation_by_symbol_and_keeps_the_rest(self) -> None:
         self.write_server()
         self.write("research/matrix.md", self.MATRIX + "`src/net/server.cpp:2:Accept` again, `src/net/x.cpp:1:Nope`\n")
         self.write("src/net/server.cpp", "// a\n// b\n// c\nvoid Server::Accept() {}\n// d\nvoid Server::Reject() {}\n")
         code, out = self.run_cli("check", "--pathspec", "research/matrix.md", "--strict-lines", "--fix-lines")
-        self.assertEqual(code, 1, out)  # x.cpp is not tracked: nothing can move it
-        self.assertIn("MOVED research/matrix.md:3: src/net/server.cpp:2:Accept -> src/net/server.cpp:4:Accept", out)
-        # The range keeps its length but is cut at the file's end.
-        self.assertIn("src/net/server.cpp:1-3:Server::Reject -> src/net/server.cpp:6:Server::Reject", out)
-        self.assertIn("MOVED research/matrix.md:5: src/net/server.cpp:2:Accept -> src/net/server.cpp:4:Accept", out)
+        self.assertEqual(code, 1, out)  # x.cpp is not tracked: nothing can rewrite it
+        self.assertIn("REWROTE research/matrix.md:3: src/net/server.cpp:2:Accept -> src/net/server.cpp:Accept", out)
+        self.assertIn("src/net/server.cpp:1-3:Server::Reject -> src/net/server.cpp:Server::Reject", out)
+        self.assertIn("REWROTE research/matrix.md:5: src/net/server.cpp:2:Accept -> src/net/server.cpp:Accept", out)
         self.assertIn("src/net/x.cpp:1:Nope is not a tracked file", out)
         self.assertIn("1 failure(s)", out)
         text = (self.root / "research/matrix.md").read_text(encoding="utf-8")
-        self.assertIn("| accept | `src/net/server.cpp:4:Accept` |", text)
-        self.assertIn("`src/net/server.cpp:6:Server::Reject`", text)
+        self.assertIn("| accept | `src/net/server.cpp:Accept` |", text)
         self.assertTrue(text.endswith("`src/net/x.cpp:1:Nope`\n"), "the rest of the record is kept")
-        # Checked again, only the untracked file is left.
-        code, out = self.run_cli("check", "--pathspec", "research/matrix.md", "--strict-lines")
-        self.assertEqual(code, 1)
-        self.assertIn("4 reference(s) in 1 record(s), 1 failure(s)", out)
-        # A range whose symbol moved inside it stays as it is.
-        self.write("research/matrix.md", "`src/net/server.cpp:3-6:Reject`\n")
-        _, out = self.run_cli("check", "--pathspec", "research/matrix.md", "--fix-lines")
-        self.assertNotIn("MOVED", out)
-
-    def test_fix_lines_moves_to_the_one_declaring_line_and_never_guesses(self) -> None:
-        # A symbol on several lines moves only to its one declaration, wherever the calls are.
-        self.write("src/net/server.cpp", "x\nAccept();\nx\nx\nx\nvoid Server::Accept()\n{\n\tAccept();\n}\n")
-        self.write("tools/x.rs", "fn other() { portfolio(1) }\n\n\npub fn portfolio(c: u8) -> u8 {\n    c\n}\n")
-        self.write("tools/y.nut", "x\nfunction PrismaticAI::Modernize(b) {\n}\nthis.Modernize(b);\n")
-        self.write("research/matrix.md", "`src/net/server.cpp:3:Accept` `tools/x.rs:2-3:portfolio` `tools/y.nut:3-3:Modernize`\n")
-        code, out = self.run_cli("check", "--pathspec", "research/matrix.md", "--strict-lines")
-        self.assertEqual(code, 1)
-        self.assertIn("src/net/server.cpp:3:Accept does not hold 'Accept' there; it is on line 2, 6, 8 "
-                      "(--fix-lines moves the citation)", out)
+        # Rewritten once, nothing moves it again.
+        self.write("src/net/server.cpp", "// e\n" * 9 + (self.root / "src/net/server.cpp").read_text())
         code, out = self.run_cli("check", "--pathspec", "research/matrix.md", "--strict-lines", "--fix-lines")
-        self.assertEqual(code, 0, out)
-        self.assertEqual((self.root / "research/matrix.md").read_text(encoding="utf-8"),
-                         "`src/net/server.cpp:6:Accept` `tools/x.rs:4-5:portfolio` `tools/y.nut:2:Modernize`\n")
-        # Several lines and no declaration among them (or two): ambiguous, so nothing is moved.
-        self.write("src/net/server.cpp", "x\nAccept();\nx\nx\nAccept();\n")
-        self.write("tools/x.rs", "fn portfolio() {}\nx\nx\nfn portfolio() {}\n")
-        self.write("research/matrix.md", "`src/net/server.cpp:3:Accept` and `tools/x.rs:2:portfolio`\n")
-        code, out = self.run_cli("check", "--pathspec", "research/matrix.md", "--fix-lines")
-        self.assertEqual(code, 1)
-        self.assertNotIn("MOVED", out)
-        self.assertIn("it is on line 2, 5 (ambiguous: edit the citation)", out)
-        self.assertIn("it is on line 1, 4 (ambiguous: edit the citation)", out)
+        self.assertNotIn("REWROTE", out)
+        self.assertIn("4 reference(s) in 1 record(s), 1 failure(s)", out)
+
+    def test_fix_lines_keeps_the_cited_line_and_never_guesses(self) -> None:
+        # A call cited by line keeps naming that call, told apart by a text of its own line.
+        self.write("tools/y.nut", 'local b = kernel("bayes-update", {prior = "jeffreys"});\n'
+                                  'local p = kernel("pert-monte-carlo", b);\nfunction kernel(id, x) {}\n'
+                                  "local acc = AIAccounting();\nlocal acc = AIAccounting();\n"
+                                  "AICompany.SetLoanAmount(AICompany.GetMaxLoanAmount());\n"
+                                  "AICompany.SetLoanAmount(loan_before);\n")
+        self.write("tools/x.rs", "x\nAccept();\nx\nx\nx\nAccept(1);\npub fn portfolio() {}\n")
+        self.write("research/matrix.md",
+                   "`tools/y.nut:1:kernel` `tools/y.nut:2:kernel` `tools/y.nut:3:kernel` "
+                   "`tools/y.nut:6:SetLoanAmount` `tools/y.nut:4:AIAccounting` "
+                   "`tools/x.rs:1:portfolio` `tools/x.rs:4:Accept`\n")
+        code, out = self.run_cli("check", "--pathspec", "research/matrix.md", "--strict-lines", "--fix-lines")
+        self.assertEqual(code, 1, out)
+        text = (self.root / "research/matrix.md").read_text(encoding="utf-8")
+        self.assertIn("`tools/y.nut:kernel@bayes-update`", text)       # a string literal first
+        self.assertIn("`tools/y.nut:kernel@pert-monte-carlo`", text)
+        self.assertIn("`tools/y.nut:kernel`", text)                    # its one declaration
+        self.assertIn("`tools/y.nut:SetLoanAmount@AICompany.GetMaxLoanAmount`", text)
+        self.assertIn("`tools/x.rs:portfolio`", text)                  # moved: its only line
+        # Two identical lines, and two calls with no declaration: left for a person.
+        self.assertIn("`tools/y.nut:4:AIAccounting`", text)
+        self.assertIn("`tools/x.rs:4:Accept`", text)
+        self.assertIn("2 failure(s)", out)
+        _, out = self.run_cli("locate", "--pathspec", "research/matrix.md")
+        self.assertIn("tools/y.nut:kernel@bayes-update -> tools/y.nut:1", out)
+        self.assertIn("tools/y.nut:kernel -> tools/y.nut:3", out)
+        self.assertNotIn("AIAccounting", out)  # a line citation is not located
         self.assertTrue(refs.declares("json ResourceMcpStatus()", "ResourceMcpStatus"))
         self.assertFalse(refs.declares("\tResourceMcpStatus();", "ResourceMcpStatus"))
         self.assertFalse(refs.declares("int x = Foo(1);", "Foo"))
@@ -314,6 +367,8 @@ class RefsTest(unittest.TestCase):
         self.assertFalse(refs.declares("for (const auto &r : RESOURCES) {", "RESOURCES"))
         self.assertTrue(refs.declares("pub struct Sinks {", "Sinks"))
         self.assertFalse(refs.declares("impl Sinks {", "Sinks"))
+        self.assertEqual(refs.needles('let x = f("ab", "abc", self.k, Tcp, do_it);', "f"),
+                         ["abc", "self.k", "do_it", "Tcp"])
 
     def test_fix_lines_needs_records_not_files(self) -> None:
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
@@ -324,10 +379,15 @@ class RefsTest(unittest.TestCase):
         plain = refs.Ref("r.md", 1, "src/net/server.cpp", None, "file", (3, 3), None)
         self.assertEqual(plain.label(), "src/net/server.cpp:3")
         self.assertIsNone(refs.moved(repo, plain), "a bare line has nothing to follow")
+        self.assertIsNone(refs.symbolic(repo, plain), "nor a symbol to cite")
         gone = refs.Ref("r.md", 1, "src/net/gone.cpp", None, "file", (1, 1), "Accept")
         self.assertIsNone(refs.moved(repo, gone))
+        self.assertIsNone(refs.symbolic(repo, gone))
         self.assertIsNone(refs.line_range(None))
         self.assertEqual(refs.line_range("4-9"), (4, 9))
+        self.assertEqual(refs.resolve(repo, refs.Ref("r.md", 1, "src/net/server.cpp", "()", "file")), [])
+        needle = refs.Ref("r.md", 1, "src/net/server.cpp", "Accept", "file", needle="void")
+        self.assertEqual(needle.label(), "src/net/server.cpp:Accept@void")
 
     def test_coverage_names_files_no_record_tracks_and_ignores_umbrellas(self) -> None:
         self.write(".ai/repo/umbrella/README.md", "---\nid: u\ntracks:\n  - 'src/**'\n---\n")

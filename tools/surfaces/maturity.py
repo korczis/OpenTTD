@@ -28,8 +28,10 @@ DEFAULTS = {"section": "Maturity", "definition": "", "levels": {}}
 
 ITEM_RE = re.compile(r"^[-*] \*\*(?P<label>[^*]+)\*\*:\s*(?P<text>.*)$")
 SPAN_RE = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")
-# The form tools/knowledge/refs judges: a path, then optionally a symbol or an anchored line.
-REF_RE = re.compile(r"^(?P<path>[A-Za-z0-9_.][A-Za-z0-9_./-]*)(?::[A-Za-z0-9_:~<>,*() -]+)?$")
+# The form tools/knowledge/refs judges: a path, then optionally a symbol or an anchored line, and
+# a symbol may carry `@text` that only its line holds (`path:Symbol@text`, refs --strict-lines).
+REF_RE = re.compile(r"^(?P<path>[A-Za-z0-9_.][A-Za-z0-9_./-]*)"
+                    r"(?::[A-Za-z0-9_:~<>,*() -]+(?:@[^`]+)?)?$")
 ISSUE_RE = re.compile(r"(?<![A-Za-z0-9])I\d{4}(?![0-9])")
 PR_RE = re.compile(r"\bPR #\d+\b")
 FENCE_RE = re.compile(r"^\s*(```|~~~)")

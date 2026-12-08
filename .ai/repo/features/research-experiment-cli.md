@@ -33,10 +33,10 @@ configure-only.
 `draft`, graded 2026-11-25 against [the levels](README.md#maturity-levels); demoted from `stable`, and no
 longer featured, because its tests run only by hand.
 
-- **shipped**: `tools/research/research:194:cmd_init`, `tools/research/research:433:cmd_validate`
-  and `tools/research/research:481:cmd_report`.
-- **tested**: `tools/research/test/research_test.sh` (assertion suite, `tools/research/test/research_test.sh:16:assert_eq`).
+- **shipped**: `tools/research/research:cmd_init@cmd_init()`, `tools/research/research:cmd_validate@cmd_validate()`
+  and `tools/research/research:cmd_report@cmd_report()`.
+- **tested**: `tools/research/test/research_test.sh` (assertion suite, `tools/research/test/research_test.sh:assert_eq@assert_eq()`).
 - **missing**: `gated`. No gate tier or CI job runs `tools/research/test/research_test.sh`; it is
-  run by hand (`.ai/repo/workflows/upstream-sync.md:73:research_test`). A step of
-  `tools/gate.sh:628:cmd_change` that runs it would promote it.
+  run by hand (`.ai/repo/workflows/upstream-sync.md:research_test`). A step of
+  `tools/gate.sh:cmd_change@cmd_change()` that runs it would promote it.
 - **documented**: `research/tooling.md`.

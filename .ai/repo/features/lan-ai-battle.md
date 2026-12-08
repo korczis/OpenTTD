@@ -61,14 +61,14 @@ is not a page of the panel shell.
 
 `stable`, graded 2026-11-25 against [the levels](README.md#maturity-levels).
 
-- **shipped**: `tools/research/ai-battle/battle.py:1444:cmd_prepare`,
-  `tools/research/ai-battle/battle.py:3235:cmd_report`,
-  `tools/research/ai-battle/battle.py:3464:cmd_check` and
-  `tools/research/ai-battle/battle.py:3634:cmd_fitness`; the records
+- **shipped**: `tools/research/ai-battle/battle.py:cmd_prepare`,
+  `tools/research/ai-battle/battle.py:cmd_report`,
+  `tools/research/ai-battle/battle.py:cmd_check` and
+  `tools/research/ai-battle/battle.py:cmd_fitness`; the records
   `research/results/battle-20261119T053541-155d18ea.json` and the others of `research/results/`.
 - **tested**: `tools/research/test_ai_battle.py`, among its cases `cmd_fitness` end to end against
-  a fake game binary (`tools/research/test_ai_battle.py:303:cmd_fitness`).
-- **gated**: `tools/gate.sh change` runs `battle.py check` (`tools/gate.sh:638:check`) and every
-  `test_*.py` under line tracing (`tools/gate.sh:681:changed`), and so does CI
-  (`.github/workflows/surfaces.yml:89:changed`).
+  a fake game binary (`tools/research/test_ai_battle.py:test_fake_match_with_two_prismatic_companies_on_one_mine_fails`).
+- **gated**: `tools/gate.sh change` runs `battle.py check` (`tools/gate.sh:check@project.battle-records-are-reproducible`) and every
+  `test_*.py` under line tracing (`tools/gate.sh:changed@every`), and so does CI
+  (`.github/workflows/surfaces.yml:changed@changed-lines`).
 - **documented**: `research/ai-battle/README.md`.

@@ -8,6 +8,7 @@ renamed file or a removed function left a record that still sent the next worker
 | command | answers | exit |
 |---|---|---|
 | `tools/knowledge/refs check [--strict-lines] [--fix-lines]` | does every file, directory, symbol, anchored line and `tracks` pathspec cited by a record still exist? | 1 naming each one that does not |
+| `tools/knowledge/refs locate` | which line does each `path:Symbol` citation name now? | 1 when one names no line or several |
 | `tools/knowledge/refs impact <rev-range>` | which records cite or track a file this range changes, and which symbols to re-read? | 0 |
 | `tools/knowledge/refs index [--out <file>]` | the reverse index: cited file → records → symbols, as JSON | 0 |
 | `tools/knowledge/refs coverage <dir>... [--strict]` | which tracked files under the directories no record's `tracks` attaches to? A `<dir>/**` umbrella is not counted | 0 (1 with `--strict` and a gap) |
@@ -36,15 +37,34 @@ the move. For `A::B::name` the last component must occur as a whole word in
 the cited file, so cite a symbol in the file that defines or declares it. A bare line number
 (`path:123`) is not verified, only its file: it rots on every upstream rebase, and symbols do not.
 
-A document that must cite lines, such as [`research/capability-matrix.md`](../../research/capability-matrix.md),
-cites each one anchored: `path:123:Symbol` (or `path:12-14:Symbol`) passes only while that line
-holds the symbol as a whole word. `check --strict-lines` also refuses a bare line number there, and
-a failure names the line the symbol is on now. `check --fix-lines` rewrites, in the record itself,
-each anchored line whose symbol moved to one line it can name without guessing: the symbol's only
-line, or its only declaring line (`fn name`, `function A::name`, `json Name()` at column 0). A
-symbol that is gone, or that moved to several lines none of which declares it, still fails, and a
-person picks the line. `surfaces.toml` declares both for the matrix, so `tools/surfaces/surfaces sync`
-moves its lines and `surfaces check` (commit hook, gate, CI) fails on a dead one.
+A document that promises one line for every citation, such as
+[`research/capability-matrix.md`](../../research/capability-matrix.md), is checked with
+`--strict-lines`, and there a citation names its line by symbol, never by number, so the document
+does not change when code above a cited line moves (two pull requests that each moved lines in a
+cited file used to rewrite the same cells and conflict on every merge):
+
+- `path:Symbol` names the symbol's only line (as a whole word), or else its only declaring line
+  (`fn name`, `function A::name`, `class`, `const`, `json Name()` at column 0); `A::name` prefers
+  the lines that hold the qualified spelling.
+- `path:Symbol@text` names the one line that holds the symbol and also the literal `text`
+  (`tools/research/mcp-panel/rhai/replan.rhai:kernel@bayes-update`), for a symbol on several lines.
+
+A citation that names no line or several fails, and so do a line number (`path:123`, or the
+anchored `path:123:Symbol`) and a span that cites a tracked file but does not parse. `check
+--fix-lines` rewrites each anchored `path:123:Symbol` into the line-free form that names the same
+line: the first cited line that still holds the symbol, or the line it moved to when that is one
+line it can name without guessing; it then adds the first `@text` of that line (a string literal, a
+compound identifier, a plain word, in that order) for which the citation names that line alone. A
+line it cannot tell apart (two identical lines) keeps its number and fails until a person cites
+another symbol, such as the enclosing function. `locate` prints the line each citation names now,
+for a reader or a renderer. `surfaces.toml` declares `check --strict-lines --fix-lines` as the
+matrix's `sync` and `check --strict-lines` as its `check`, so `tools/surfaces/surfaces sync`
+migrates and `surfaces check` (commit hook, gate, CI) fails on a dead or ambiguous citation. A
+citation still breaks when another pull request removes, renames or duplicates its symbol; each
+branch is green and master's check names it after the merge.
+
+Outside `--strict-lines` an anchored `path:123:Symbol` (or `path:12-14:Symbol`) is still accepted
+while that line holds the symbol; a failure names the line the symbol is on now.
 
 Not judged, because they are not claims about this tree: a span with no extension, no trailing `/`
 and no symbol that resolves to nothing (a branch such as `research/x`, a method such as

@@ -46,13 +46,13 @@ The post-mortem is the diagnosis when that rule fails.
 
 `stable`, graded 2026-11-25 against [the levels](README.md#maturity-levels).
 
-- **shipped**: the causes `tools/research/mcp-rhai/src/postmortem.rs:133:stalls_small` and the
-  binary `tools/research/mcp-rhai/src/bin/battle-postmortem.rs:403:main`; a record,
+- **shipped**: the causes `tools/research/mcp-rhai/src/postmortem.rs:stalls_small@STALL_PEAK_VEHICLES` and the
+  binary `tools/research/mcp-rhai/src/bin/battle-postmortem.rs:main`; a record,
   `research/results/postmortem-155d18ea50071e72.json`.
 - **tested**: the unit tests in `tools/research/mcp-rhai/src/postmortem.rs`, among them
-  `tools/research/mcp-rhai/src/postmortem.rs:693:a_stalled_bot_is_last_and_stalls_small`; the
+  `tools/research/mcp-rhai/src/postmortem.rs:a_stalled_bot_is_last_and_stalls_small`; the
   binary's `check` proves each committed `.md` is what its `.json` derives.
 - **gated**: CI's Research Rust tests run `cargo test --bin battle-postmortem`
-  (`.github/workflows/research-rust.yml:191:battle-postmortem`) on every pull request that touches
-  the crate, and `tools/gate.sh change` runs its `check` (`tools/gate.sh:663:battle`).
+  (`.github/workflows/research-rust.yml:bin@--bin battle-postmortem`) on every pull request that touches
+  the crate, and `tools/gate.sh change` runs its `check` (`tools/gate.sh:battle@manifest-path`).
 - **documented**: `research/battle-postmortem.md`.

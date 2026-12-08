@@ -11,10 +11,11 @@ What counts as a reference, in a scanned Markdown file outside fenced code block
 
   - an inline code span whose first path segment is a top-level entry git tracks, of the form
     `path`, `path/` (a directory), `path:Symbol` (`A::B::name` checks the last component,
-    and `name()` is the same as `name`), `path:123` or `path:12-14` (only the file is checked:
-    a bare line number cannot be verified and rots on every rebase, so cite a symbol instead),
-    or `path:123:Symbol` / `path:12-14:Symbol`, a line anchored to a symbol: the lines must
-    exist and the symbol must occur, as a whole word, on one of them;
+    and `name()` is the same as `name`), `path:Symbol@text` (a line that holds the symbol and
+    also the literal `text`), `path:123` or `path:12-14` (only the file is checked: a bare line
+    number cannot be verified and rots on every rebase, so cite a symbol instead), or
+    `path:123:Symbol` / `path:12-14:Symbol`, a line anchored to a symbol: the lines must exist
+    and the symbol must occur, as a whole word, on one of them;
   - each pathspec in the front matter's `tracks:` list;
   - each `file:<path>` value of the front matter (a `provenance.derived_from` entry, a
     `relations[].target`): a knowledge record that relates to a file which was moved, such as a
@@ -22,11 +23,18 @@ What counts as a reference, in a scanned Markdown file outside fenced code block
 
 A file reference must name a tracked file, a directory reference a directory holding tracked
 files, a symbol must occur as a whole word in the file it is cited in, an anchored line must
-hold its symbol, and a `tracks` pathspec must match at least one tracked file. With
-`--strict-lines` a bare line number fails too: a document that promises `path:line` citations
-(a capability matrix) cites every one anchored, so each is checked. An anchored line that moved
-is named with the line its symbol is on now; `--fix-lines` rewrites it when that line is
-unambiguous (the symbol's only line, or its only declaring line).
+hold its symbol, and a `tracks` pathspec must match at least one tracked file.
+
+`--strict-lines` is for a document that promises one line for every citation (a capability
+matrix) and must not change when code above a cited line moves: there every citation of a file
+names its line by symbol, never by number. `path:Symbol` names the symbol's only line, or else its
+only declaring line (`fn`, `def`, `function`, `class`, `const`, a definition at column 0);
+`path:Symbol@text` names the one line that holds both. A citation that names no line, or several,
+fails, and so do a line number (anchored or bare) and a span that cites a tracked file but does
+not parse. `--fix-lines` rewrites each anchored `path:123:Symbol` into the line-free form that names
+the same line (adding `@text` from that line when the symbol alone is ambiguous), following a
+symbol that moved when its new line is unambiguous; one it cannot name without guessing stays and
+fails. `locate` prints the line each citation names, for a reader or a renderer.
 
 What is not judged, because it is not a claim about this tree: a span that resolves to nothing
 and has no file extension, no trailing `/` and no symbol (a branch such as `research/x`, a
@@ -38,8 +46,9 @@ Commands:
   check  [--pathspec P]... [--file F]... [--strict-lines] [--fix-lines]
                                      every reference resolves; exit 1 naming each that does not
                                      (--file: any file, such as a model's answer, judged the same;
-                                     --strict-lines: a line number must be anchored; --fix-lines:
-                                     move each anchored line whose symbol moved unambiguously)
+                                     --strict-lines: every file citation names one line by symbol;
+                                     --fix-lines: rewrite each anchored line into that form)
+  locate [--pathspec P]...           the line each symbol citation names, as path:line
   index  [--pathspec P]... [--out F] the reverse index (cited file -> records) as JSON
   impact <rev-range> [--pathspec P]... [--json]
                                      the records that cite or track a file the range changes,
@@ -66,8 +75,11 @@ DEFAULT_PATHSPECS = [":(glob).ai/**/*.md",
 
 SPAN = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")
 REF = re.compile(r"^(?P<path>[A-Za-z0-9_.][A-Za-z0-9_./-]*)"
-                 r"(?::(?:(?P<symbol>[A-Za-z_~][A-Za-z0-9_:~<>,* ]*(?:\(\))?)"
+                 r"(?::(?:(?P<symbol>[A-Za-z_~][A-Za-z0-9_:~<>,* ]*(?:\(\))?)(?:@(?P<needle>[^`]+))?"
                  r"|(?P<line>[0-9]+(?:-[0-9]+)?)(?::(?P<anchor>[A-Za-z_~][A-Za-z0-9_:~]*(?:\(\))?))?))?$")
+# A span that starts like a citation of a file (`path:...`); judged under --strict-lines when REF
+# cannot parse the rest, so a malformed citation fails instead of dropping out of the check.
+CITED = re.compile(r"^(?P<path>[A-Za-z0-9_.][A-Za-z0-9_./-]*):\S")
 FENCE = re.compile(r"^\s*(```|~~~)")
 HISTORY = re.compile(r"^status:\s*['\"]?(superseded|deprecated)\b", re.M)
 
@@ -78,19 +90,24 @@ class Ref:
     line: int
     path: str
     symbol: str | None
-    kind: str  # file | dir | tracks
+    kind: str  # file | dir | tracks | malformed
     lines: tuple[int, int] | None = None  # a cited line or range, `path:12-14`
     anchor: str | None = None             # the symbol a cited line must hold, `path:12:Name`
     raw: str = ""                         # the span as written, which --fix-lines replaces
+    needle: str | None = None             # the text the symbol's line also holds, `path:Name@text`
 
     def label(self) -> str:
         if self.kind == "tracks":
             return f"tracks '{self.path}'"
+        if self.kind == "malformed":
+            return self.raw
         if self.lines:
             a, b = self.lines
             cited = f"{self.path}:{a}" + (f"-{b}" if b != a else "")
             return cited + (f":{self.anchor}" if self.anchor else "")
-        return f"{self.path}:{self.symbol}" if self.symbol else self.path
+        if self.symbol:
+            return f"{self.path}:{self.symbol}" + (f"@{self.needle}" if self.needle else "")
+        return self.path
 
 
 @dataclass
@@ -227,6 +244,9 @@ def scan(repo: Repo, record: str, text: str | None = None) -> list[Ref]:
         for span in SPAN.findall(line):
             m = REF.match(span.strip())
             if not m:
+                c = CITED.match(span.strip())
+                if c and c.group("path") in repo.files:
+                    refs.append(Ref(record, n, c.group("path"), None, "malformed", raw=span.strip()))
                 continue
             path, symbol = m.group("path"), m.group("symbol")
             if "/" not in path or path.split("/")[0] not in repo.top:
@@ -236,7 +256,8 @@ def scan(repo: Repo, record: str, text: str | None = None) -> list[Ref]:
                 refs.append(Ref(record, n, bare, None, "dir"))
             elif symbol or "." in bare.rsplit("/", 1)[-1] or bare in repo.files:
                 refs.append(Ref(record, n, bare, symbol.strip() if symbol else None, "file",
-                                line_range(m.group("line")), m.group("anchor"), span.strip()))
+                                line_range(m.group("line")), m.group("anchor"), span.strip(),
+                                m.group("needle")))
     return refs
 
 
@@ -289,6 +310,75 @@ def moved(repo: Repo, ref: Ref) -> Ref | None:
     return Ref(ref.record, ref.line, ref.path, None, "file", (to, end), ref.anchor)
 
 
+def resolve(repo: Repo, ref: Ref) -> list[int]:
+    """The lines a symbol citation names: those that hold the symbol as a whole word (and its
+    `@text`, when it has one), narrowed to the lines holding its qualified form `A::name` when some
+    do, and else to its one declaring line when there is exactly one. One line is a resolved
+    citation; several are ambiguous, and none means the symbol (or its text) is not there."""
+    symbol = ref.symbol or ""
+    word = symbol_word(symbol)
+    if not word:
+        return []
+    lines = repo.text(ref.path).splitlines()
+    rx = word_rx(symbol)
+    found = [n for n, line in enumerate(lines, start=1)
+             if rx.search(line) and (not ref.needle or ref.needle in line)]
+    qualified = re.sub(r"<.*>", "", symbol.strip().removesuffix("()"))
+    if len(found) > 1 and "::" in qualified:
+        found = [n for n in found if qualified in lines[n - 1]] or found
+    if len(found) > 1:
+        decl = [n for n in found if declares(lines[n - 1], word)]
+        if len(decl) == 1:
+            return decl
+    return found
+
+
+# Words too common to tell one line from another: a disambiguator is chosen among the others.
+COMMON = {"and", "auto", "const", "def", "else", "false", "fn", "for", "function", "if", "impl",
+          "let", "local", "mut", "null", "pub", "return", "self", "static", "this", "true", "var",
+          "void", "while"}
+TOKEN = re.compile(r'"([^"`\n]{3,40})"|([A-Za-z_][A-Za-z0-9_]*(?:(?:::|\.|-)[A-Za-z_][A-Za-z0-9_]*)*)')
+
+
+def needles(line: str, word: str) -> list[str]:
+    """Texts of the target line that may tell it from the symbol's other lines, most meaningful
+    first: a short string literal (a kernel's name, a key), then a compound identifier
+    (`AICompany.GetMaxLoanAmount`, `read_only`, `TcpListener`), then a plain word; within each,
+    in the order they stand on the line. Whether one tells the line apart is `resolve`'s answer."""
+    seen, out = set(), []
+    for pos, m in enumerate(TOKEN.finditer(line)):
+        tok = m.group(1) or m.group(2)
+        if tok in seen or tok == word or len(tok) < 3 or tok.lower() in COMMON:
+            continue
+        seen.add(tok)
+        kind = 0 if m.group(1) else 1 if re.search(r"[._:-]|[a-z][A-Z]", tok) else 2
+        out.append((kind, pos, tok))
+    return [tok for *_, tok in sorted(out)]
+
+
+def symbolic(repo: Repo, ref: Ref) -> Ref | None:
+    """The line-free citation of an anchored line, naming the same line: `path:Symbol` when that
+    resolves to it, else `path:Symbol@text` with text taken from that line. The line is the first
+    cited line that holds the symbol, or where the symbol moved when that is unambiguous (`moved`).
+    None when neither is known, or when no text of the line tells it from the symbol's other lines
+    (identical lines): a person cites another symbol."""
+    if not (ref.lines and ref.anchor) or ref.path not in repo.files:
+        return None
+    a, b = ref.lines
+    held = [n for n in anchor_lines(repo, ref) if a <= n <= b]
+    to = held[0] if held else (m.lines[0] if (m := moved(repo, ref)) and m.lines else None)
+    if to is None:
+        return None
+    cite = Ref(ref.record, ref.line, ref.path, ref.anchor, "file", raw=ref.raw)
+    if resolve(repo, cite) == [to]:
+        return cite
+    for text in needles(repo.text(ref.path).splitlines()[to - 1], symbol_word(ref.anchor)):
+        candidate = Ref(ref.record, ref.line, ref.path, ref.anchor, "file", raw=ref.raw, needle=text)
+        if resolve(repo, candidate) == [to]:
+            return candidate
+    return None
+
+
 def symbol_word(symbol: str) -> str:
     s = symbol.strip().removesuffix("()")
     s = re.sub(r"<.*>", "", s)
@@ -314,6 +404,9 @@ def problem(repo: Repo, ref: Ref, strict_lines: bool = False) -> str | None:
 
 
 def problem_of(repo: Repo, ref: Ref, strict_lines: bool = False) -> str | None:
+    if ref.kind == "malformed":
+        return ("cites a tracked file but does not parse as path:Symbol or path:Symbol@text"
+                if strict_lines else None)
     if ref.kind == "tracks":
         rx = glob_regex(ref.path)
         return None if any(rx.match(f) for f in repo.files) else "matches no tracked file"
@@ -322,39 +415,48 @@ def problem_of(repo: Repo, ref: Ref, strict_lines: bool = False) -> str | None:
     if ref.path not in repo.files:
         return "is not a tracked file"
     if ref.lines:
-        return line_problem(repo, ref, strict_lines)
+        if strict_lines:
+            fix = symbolic(repo, ref)
+            how = (f"--fix-lines rewrites it as {fix.label()}" if fix else
+                   "cite path:Symbol, or path:Symbol@text with a text only that line holds")
+            return f"cites a line number, which moves with every edit above it ({how})"
+        return line_problem(repo, ref)
     if ref.symbol:
         word = symbol_word(ref.symbol)
-        if not word or not re.search(r"(?<![A-Za-z0-9_])" + re.escape(word) + r"(?![A-Za-z0-9_])",
-                                     repo.text(ref.path)):
+        if not word or not word_rx(ref.symbol).search(repo.text(ref.path)):
             return f"does not contain '{word}'"
+        found = resolve(repo, ref)
+        if not found:
+            return f"has no line that holds both '{word}' and '{ref.needle}'"
+        if strict_lines and len(found) > 1:
+            at = ", ".join(str(n) for n in found[:5]) + (" ..." if len(found) > 5 else "")
+            return (f"names {len(found)} lines ({at}): add @text that only the cited line holds, "
+                    f"or cite another symbol")
     return None
 
 
-def line_problem(repo: Repo, ref: Ref, strict_lines: bool) -> str | None:
+def line_problem(repo: Repo, ref: Ref) -> str | None:
+    """A line number outside --strict-lines: a bare one checks only its file; an anchored one must
+    hold its symbol."""
+    if not ref.anchor:
+        return None
     a, b = ref.lines or (0, 0)
-    count = len(repo.text(ref.path).splitlines())
-    exists = 1 <= a <= b <= count
-    if ref.anchor:
-        word = symbol_word(ref.anchor)
-        found = anchor_lines(repo, ref)
-        if exists and any(a <= n <= b for n in found):
-            return None
-        if not found:
-            return f"does not contain '{word}'"
-        at = ", ".join(str(n) for n in found[:5]) + (" ..." if len(found) > 5 else "")
-        how = "--fix-lines moves the citation" if moved(repo, ref) else "ambiguous: edit the citation"
-        return f"does not hold '{word}' there; it is on line {at} ({how})"
-    if not strict_lines:
-        return None  # a bare line number: only the file is checked
-    if not exists:
-        return f"has {count} line(s), so line {a if a == b else f'{a}-{b}'} does not exist"
-    return "cites a line with no anchor, which no check can verify: cite it as path:line:Symbol"
+    word = symbol_word(ref.anchor)
+    found = anchor_lines(repo, ref)
+    if any(a <= n <= b for n in found):
+        return None
+    if not found:
+        return f"does not contain '{word}'"
+    at = ", ".join(str(n) for n in found[:5]) + (" ..." if len(found) > 5 else "")
+    fix = symbolic(repo, ref)
+    how = f"--fix-lines rewrites it as {fix.label()}" if fix else "ambiguous: edit the citation"
+    return f"does not hold '{word}' there; it is on line {at} ({how})"
 
 
 def fix_lines(repo: Repo, refs: list[Ref]) -> list[tuple[Ref, Ref]]:
-    """Rewrite, in each record, every anchored line whose symbol moved; the moves made."""
-    moves = [(r, to) for r in refs if (to := moved(repo, r))]
+    """Rewrite, in each record, every anchored line into the line-free citation of the same line
+    (`symbolic`); the rewrites made."""
+    moves = [(r, to) for r in refs if (to := symbolic(repo, r))]
     by_record: dict[str, list[tuple[Ref, Ref]]] = {}
     for old, new in moves:
         by_record.setdefault(old.record, []).append((old, new))
@@ -385,7 +487,7 @@ def cmd_check(repo: Repo, pathspecs: list[str], files: list[str] | None = None,
     if fix:
         moves = fix_lines(repo, refs)
         for old, new in moves:
-            print(f"MOVED {old.record}:{old.line}: {old.label()} -> {new.label()}")
+            print(f"REWROTE {old.record}:{old.line}: {old.label()} -> {new.label()}")
         done = {id(old): new for old, new in moves}
         refs = [done.get(id(r), r) for r in refs]
     bad = [(r, p) for r in refs if (p := problem(repo, r, strict_lines))]
@@ -393,6 +495,22 @@ def cmd_check(repo: Repo, pathspecs: list[str], files: list[str] | None = None,
         print(f"FAIL {r.record}:{r.line}: {r.label()} {p}")
     recs = len({r.record for r in refs})
     print(f"refs check: {len(refs)} reference(s) in {recs} record(s), {len(bad)} failure(s)")
+    return 1 if bad else 0
+
+
+def cmd_locate(repo: Repo, pathspecs: list[str]) -> int:
+    """The line each symbol citation names, `path:line`; `?` with the reason when it names none or
+    several. Exit 1 when one does not resolve."""
+    bad = 0
+    for r in all_refs(repo, pathspecs):
+        if r.kind != "file" or not r.symbol:
+            continue
+        found = resolve(repo, r) if r.path in repo.files else []
+        if len(found) == 1:
+            print(f"{r.record}:{r.line}: {r.label()} -> {r.path}:{found[0]}")
+        else:
+            bad += 1
+            print(f"{r.record}:{r.line}: {r.label()} -> ? ({problem(repo, r, True) or 'unresolved'})")
     return 1 if bad else 0
 
 
@@ -513,16 +631,16 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="refs", description=__doc__.split("\n\n")[0])
     ap.add_argument("--repo", default=None, help="repository root (default: git toplevel of cwd)")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("check", "index", "impact", "coverage"):
+    for name in ("check", "index", "impact", "coverage", "locate"):
         p = sub.add_parser(name)
         p.add_argument("--pathspec", action="append", help="records to scan (repeatable)")
         if name == "check":
             p.add_argument("--file", action="append",
                            help="check these files instead, tracked or not (an external answer)")
             p.add_argument("--strict-lines", action="store_true",
-                           help="a line number must be anchored (path:line:Symbol) and exist")
+                           help="every file citation names one line by symbol (path:Symbol[@text])")
             p.add_argument("--fix-lines", action="store_true",
-                           help="move every anchored line whose symbol moved, in its record")
+                           help="rewrite every anchored path:line:Symbol into that form, in its record")
         if name == "index":
             p.add_argument("--out")
         if name == "impact":
@@ -546,6 +664,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_index(repo, specs, args.out)
     if args.cmd == "coverage":
         return cmd_coverage(repo, args.prefix, specs, args.json, args.strict)
+    if args.cmd == "locate":
+        return cmd_locate(repo, specs)
     return cmd_impact(repo, args.range, specs, args.json)
 
 

@@ -9,9 +9,10 @@
 # This merges origin/master into <branch> and runs `tools/surfaces/surfaces sync` on the result,
 # so the branch holds what master will hold after the merge.
 #
-#   - A merge conflict inside a generated region (between `<!-- name:begin ... -->` and
-#     `<!-- name:end ... -->`, any tool's markers) is resolved by taking master's side; the sync
-#     that follows rewrites the region from the merged sources either way.
+#   - A generated region (between `<!-- name:begin ... -->` and `<!-- name:end ... -->`, any
+#     tool's markers) and a citation that only moved its line never conflict: the clone's merge
+#     driver (tools/surfaces/merge_regions.py, which this declares when it is missing) takes them by
+#     rule, and the sync that follows rewrites every region from the merged sources.
 #   - Any other conflict is left to the branch's owner: the merge is aborted and the exit is 10.
 #   - The merge commit, "Merge origin/master into <branch>", already holds the regenerated
 #     regions, so a local pre-commit hook that runs surfaces check accepts it. A branch that holds
@@ -42,6 +43,7 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n "$branch" ]] || { echo "refresh-branch: name a branch (usage: refresh-branch -h)" >&2; exit 2; }
 
+HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 TITLE="Doc: [Surfaces] Regenerate derived regions after merging master"
@@ -66,6 +68,9 @@ trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+# Derived regions and matrix citations merge by rule (merge_regions.py, declared once per clone and
+# shared by every worktree of it): the merge below then conflicts only where a person must choose.
+python3 -B "$HERE/merge_regions.py" --install --quiet --repo "$ROOT" >&2
 git worktree add -q --detach "$WT" "origin/$branch"
 cd "$WT"
 start="$(git rev-parse HEAD)"
@@ -77,44 +82,11 @@ if ! git merge-base --is-ancestor origin/master HEAD; then
   merging=1
 fi
 if [[ $merging == 1 ]] && ! git merge -q --no-commit --no-ff origin/master >/dev/null 2>&1; then
-  # Resolve the conflicts that sit inside generated regions; anything else stays the owner's.
-  if ! python3 - "$(git diff --name-only --diff-filter=U)" <<'EOF'
-import re, sys
-from pathlib import Path
-BEGIN = re.compile(r"<!-- ?(?:surfaces:begin [a-z0-9-]+|[A-Za-z0-9_-]+:begin)\b")
-END = re.compile(r"<!-- ?(?:surfaces:end [a-z0-9-]+|[A-Za-z0-9_-]+:end)\b")
-for name in filter(None, sys.argv[1].split("\n")):
-    out, inside, state, ours, theirs = [], False, None, [], []
-    for line in Path(name).read_text().splitlines(keepends=True):
-        if state is None and line.startswith("<<<<<<< "):
-            state, ours, theirs = "ours", [], []
-        elif state == "ours" and line.startswith("||||||| "):
-            state = "base"
-        elif state in ("ours", "base") and line.startswith("======="):
-            state = "theirs"
-        elif state == "theirs" and line.startswith(">>>>>>> "):
-            if not inside:
-                sys.exit(f"{name}: a conflict outside a generated region")
-            out += theirs  # master's side; the sync rewrites the region anyway
-            state = None
-        elif state == "ours":
-            ours.append(line)
-        elif state == "theirs":
-            theirs.append(line)
-        elif state is None:
-            if BEGIN.search(line):
-                inside = True
-            elif END.search(line):
-                inside = False
-            out.append(line)
-    Path(name).write_text("".join(out))
-EOF
-  then
-    git merge --abort
-    echo "refresh-branch: $branch conflicts with master outside the derived regions; left to its owner"
-    exit 10
-  fi
-  git add -- $(git diff --name-only --diff-filter=U)
+  # The merge driver already took every generated region and every line-number-only citation
+  # change; a conflict left is in prose or code, and stays the owner's.
+  git merge --abort
+  echo "refresh-branch: $branch conflicts with master outside the derived regions; left to its owner"
+  exit 10
 fi
 
 tools/surfaces/surfaces sync >/dev/null

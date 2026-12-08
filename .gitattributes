@@ -1,0 +1,6 @@
+# Derived text merges by rule, not by hand (tools/surfaces/README.md, "Parallel merges"): the
+# driver tools/surfaces/merge_regions.py sets every generated region aside and compares capability
+# matrix citations without line numbers, merges the rest as git would, and leaves the regions to
+# `tools/surfaces/surfaces sync`. It is declared per clone (`surfaces sync` does it, or
+# `python3 -B tools/surfaces/merge_regions.py --install`); a clone without it merges as plain text.
+*.md merge=surfaces

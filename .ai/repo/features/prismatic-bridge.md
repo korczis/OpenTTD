@@ -44,7 +44,7 @@ vanilla server the only control is still rcon `start_ai`/`reload_ai`, which rest
   tests it. Its end-to-end check, `tools/research/bridge-live-check`, is run by hand only, and the
   Rust rewrite decided in I0012 is not done. This repository's half is in place: the decision
   contract `research/prismatic-bridge/decision-contract.schema.json` and the panel's pull
-  (`tools/research/mcp-rhai/src/panel_decision.rs:782:pull_with`), tested by
-  `tools/research/mcp-rhai/src/panel_decision.rs:1176:the_contracts_example_and_prismatics_answer_are_directives`
-  and gated in CI (`.github/workflows/research-rust.yml:190-191:cargo`).
+  (`tools/research/mcp-rhai/src/panel_decision.rs:pull_with`), tested by
+  `tools/research/mcp-rhai/src/panel_decision.rs:the_contracts_example_and_prismatics_answer_are_directives`
+  and gated in CI (`.github/workflows/research-rust.yml:cargo@cargo test --release --locked`).
 - **documented**: `research/prismatic-bridge/ARCHITECTURE.md`.

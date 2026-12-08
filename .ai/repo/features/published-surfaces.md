@@ -46,13 +46,13 @@ overwritten on every sync, so an edit made there is lost.
 
 `stable`, graded 2026-11-25 against [the levels](README.md#maturity-levels).
 
-- **shipped**: `tools/surfaces/surfaces.py:2373:run_check` and the rest of `tools/surfaces/`.
+- **shipped**: `tools/surfaces/surfaces.py:run_check` and the rest of `tools/surfaces/`.
 - **tested**: the scratch-repository tests of `tools/surfaces/`, among them
-  `tools/surfaces/test_facts_site_only.py:48:test_a_site_only_fact_is_not_written_into_the_region`
+  `tools/surfaces/test_facts_site_only.py:test_a_site_only_fact_is_not_written_into_the_region`
   and `tools/surfaces/test_maturity.py`.
-- **gated**: the pre-commit hook (`.ai/repo/policy.yaml:206:surfaces`), `tools/gate.sh change`
-  (`tools/gate.sh:634:check`) and CI, which runs both the check and the tests
-  (`.github/workflows/surfaces.yml:64:check`, `.github/workflows/surfaces.yml:67:unittest`).
+- **gated**: the pre-commit hook (`.ai/repo/policy.yaml:surfaces@surfaces-on-commit`), `tools/gate.sh change`
+  (`tools/gate.sh:check@==> tools/surfaces/surfaces check`) and CI, which runs both the check and the tests
+  (`.github/workflows/surfaces.yml:check@surfaces check`, `.github/workflows/surfaces.yml:unittest`).
 - **documented**: `README.md` and `tools/surfaces/README.md`. The second is not in `docs:`: no
   source class of `.ai/repo/knowledge/sources.yaml` indexes a README under `tools/`, so
   `majordomus product validate` refused the reference.

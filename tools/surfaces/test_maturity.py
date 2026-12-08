@@ -55,6 +55,11 @@ class Check(unittest.TestCase):
                 "## After\n\n- **bogus**: x\n")
         self.assertEqual(self.problems("stable", body), [])
 
+    def test_a_line_free_citation_with_text_counts_as_evidence(self):
+        body = ("\n## Maturity\n\n`stable`.\n\n- **shipped**: `src/a.py:run@def run()`.\n"
+                "- **tested**: `src/a.py:run`.\n")
+        self.assertEqual(self.problems("stable", body), [])
+
     def test_a_status_that_is_not_a_level_is_refused(self):
         (line, msg), = self.problems("active", "")
         self.assertEqual(line, 1)

@@ -174,13 +174,32 @@ that each add a document both write the same new number, both pass on their own,
 to merge leaves `README.md` one short. Waiting for every owner to re-sync turns auto-merge into a
 race. What keeps it from blocking:
 
+- **Derived text merges by rule, not by hand.** `.gitattributes` marks every Markdown file
+  `merge=surfaces`, and the driver [`merge_regions.py`](merge_regions.py) sets each generated
+  region's body aside (any tool's `<!-- name:begin -->`/`<!-- name:end -->` pair), compares a
+  legacy `path:123:Symbol` citation without its number, merges the rest with `git merge-file`, and
+  puts each body back by a three-way rule (theirs where ours left it as base had it, else ours). A
+  body taken this way can be stale, so the merge is followed by `surfaces sync`, and `surfaces
+  check` refuses the commit until it ran. Markers that do not pair up turn the rule off for that
+  file (a plain text merge, nothing dropped), and a conflict in prose or code is still a conflict.
+  Measured on master's merges of 2026-11-22 to 2026-11-23: 143 of 428 merge commits conflicted,
+  100 of them only in derived text (README `facts`, the capability matrix's line numbers,
+  `open-findings`, `ai-plan`).
+- **The driver is declared per clone**, by its owner, once: `python3 -B
+  tools/surfaces/merge_regions.py --install` sets `merge.surfaces.driver` in the clone's config and
+  `*.md merge=surfaces` in its `info/attributes`, both shared by every worktree, so a branch whose
+  tree predates `.gitattributes` gets the driver from its first merge too (git reads a path's
+  attributes from ours). A clone without it merges as plain text, never worse; `surfaces sync`
+  says so, and `refresh-branch` declares it. GitHub's own merge runs no custom driver: a pull
+  request whose base moved can still be reported conflicting there, and one local `git merge
+  origin/master` plus `surfaces sync` (or `refresh-branch`) settles it without a choice to make.
 - **A branch behind master still merges.** Branch protection is `strict: false` and requires only
   "Check and build", so master moving does not by itself block a pull request.
 - **The default branch builds from regenerated regions**, so a count that slipped through never
   stops the site and the wiki from deploying, and master's next state is correct.
 - **When a stale count turns a pull request red, its owner refreshes it**:
-  `tools/surfaces/refresh-branch <branch>` merges `origin/master` into the branch, resolves a
-  conflict inside a generated region by taking master's side, and runs `surfaces sync` before it
+  `tools/surfaces/refresh-branch <branch>` merges `origin/master` into the branch with the merge
+  driver above (declared first when the clone lacks it), and runs `surfaces sync` before it
   commits, so the one merge commit, "Merge origin/master into <branch>", already holds the
   regenerated regions and a local pre-commit hook that runs `surfaces check` accepts it. A branch
   that already holds master but has stale regions gets one "Doc: [Surfaces] Regenerate derived
@@ -201,6 +220,8 @@ race. What keeps it from blocking:
   filled the runner queue. Running it from CI again needs a push that starts `pull_request`
   workflows (an App or PAT token), which is the owner's call.
 
+`tools/surfaces/test_merge_regions.py` runs every path of the driver, in process and through real
+`git merge` runs in scratch repositories (a branch older than `.gitattributes` included).
 `tools/surfaces/test_refresh_branch.py` runs every path of `refresh-branch` against scratch
 repositories, including that the calling checkout keeps its branch and that no temporary
 worktree survives a failure or a signal, and `tools/surfaces/test_surfaces_workflow.py` keeps the workflow from pushing to a

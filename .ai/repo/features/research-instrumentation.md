@@ -32,15 +32,15 @@ separate evidence.
 
 `stable`, graded 2026-11-25 against [the levels](README.md#maturity-levels).
 
-- **shipped**: `cmake/Options.cmake:65:OPTION_RESEARCH_INSTRUMENTATION`, which defines the macro
-  `OTTD_RESEARCH_INSTRUMENTATION` (`cmake/Options.cmake:139:add_definitions`); the command
-  `src/console_cmds.cpp:1780:ConResearchStatus` inside its guard
-  (`src/console_cmds.cpp:1770:OTTD_RESEARCH_INSTRUMENTATION`).
+- **shipped**: `cmake/Options.cmake:OPTION_RESEARCH_INSTRUMENTATION@AGENTS.md`, which defines the macro
+  `OTTD_RESEARCH_INSTRUMENTATION` (`cmake/Options.cmake:add_definitions@DOTTD_RESEARCH_INSTRUMENTATION`); the command
+  `src/console_cmds.cpp:ConResearchStatus` inside its guard
+  (`src/console_cmds.cpp:ConResearchStatus`).
 - **tested**: the gate's checks of both halves of the headline: a research build carries
-  `research_status` (`tools/gate.sh:740:research_status`), a default build carries no string naming
-  research (`tools/gate.sh:562:default_build_free_of_research`), and every source line naming
-  research is inside a guard (`tools/gate.sh:500:research_code_is_guarded`).
-- **gated**: `tools/gate.sh change` runs the second and third (`tools/gate.sh:667:research_code_is_guarded`,
-  `tools/gate.sh:701:default_build_free_of_research`); the research tier
-  (`tools/gate.sh:716:cmd_research`) runs the first.
+  `research_status` (`tools/gate.sh:research_status@$(strings `), a default build carries no string naming
+  research (`tools/gate.sh:default_build_free_of_research@default_build_free_of_research()`), and every source line naming
+  research is inside a guard (`tools/gate.sh:research_code_is_guarded@research_code_is_guarded()`).
+- **gated**: `tools/gate.sh change` runs the second and third (`tools/gate.sh:cmd_change@cmd_change()`,
+  `tools/gate.sh:default_build_free_of_research@$status`); the research tier
+  (`tools/gate.sh:cmd_research@cmd_research()`) runs the first.
 - **documented**: `research/tooling.md`.

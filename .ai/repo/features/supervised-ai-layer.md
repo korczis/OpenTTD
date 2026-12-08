@@ -31,10 +31,10 @@ It does not accept a proposed ADR. That is the owner's act.
 
 `stable`, graded 2026-11-25 against [the levels](README.md#maturity-levels).
 
-- **shipped**: the layer's manifest (`.ai/manifest.yaml:3:schema`) and its policy's enforcement
-  entries (`.ai/repo/policy.yaml:195:enforcement`).
+- **shipped**: the layer's manifest (`.ai/manifest.yaml:schema@ai-repository`) and its policy's enforcement
+  entries (`.ai/repo/policy.yaml:enforcement`).
 - **tested**: `majordomus doctor` proves the layer: the manifest resolves, the rules resolve, and
-  every enforcement entry is wired (`.ai/repo/policy.yaml:196:doctor`).
+  every enforcement entry is wired (`.ai/repo/policy.yaml:doctor@doctor-on-commit`).
 - **gated**: the pre-commit hook runs `majordomus doctor` and the pre-push hook runs
-  `majordomus finish --check` (`.ai/repo/policy.yaml:196:doctor`, `.ai/repo/policy.yaml:200:finish`).
+  `majordomus finish --check` (`.ai/repo/policy.yaml:doctor@doctor-on-commit`, `.ai/repo/policy.yaml:finish@finish-on-push`).
 - **documented**: `AGENTS.md`.

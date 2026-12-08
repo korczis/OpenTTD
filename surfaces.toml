@@ -20,6 +20,12 @@ libraries = { "chart.js" = "Apache ECharts", "cytoscape" = "Apache ECharts (grap
 
 # Numbers the README and other documents state, each counted from the tracked files on every
 # sync by the `facts` region (tools/surfaces/README.md). Only what to count is declared here.
+# `site_only` marks a count that pull requests change all the time: committed into README.md each
+# branch wrote its own number into the same line, and those lines were the commonest merge conflict
+# of the repository (128 of the conflict hunks in master's merges of 2026-11-22/23). Such a count is
+# shown on the site's overview, computed at build time, and nowhere committed. Marked: every fact
+# that changed in three or more of master's 140 pull-request merges of that day (research tools 13,
+# issues 10, MCP unit tests 9, Rhai scripts 6, knowledge records 3, ADRs 3).
 [[facts.items]]
 id = "game-commands"
 group = "mcp"
@@ -40,6 +46,7 @@ link = "research/prismatic-mcp/07-resource-catalog.md"
 
 [[facts.items]]
 id = "mcp-unit-tests"
+site_only = true
 group = "proof"
 label = "unit test cases for the MCP server (Catch2, `[prismatic_mcp]`)"
 matches = '^TEST_CASE\('
@@ -55,6 +62,7 @@ link = "tools/research/mcp-duel"
 
 [[facts.items]]
 id = "research-tools"
+site_only = true
 group = "tooling"
 label = "research tools and checks (`tools/research/*`, shell and Python)"
 files = "tools/research/*"
@@ -69,6 +77,7 @@ link = "research/mcp-control.md"
 
 [[facts.items]]
 id = "rhai-scripts"
+site_only = true
 group = "tooling"
 label = "Rhai scripts that drive a live game (director, narrator, steward, …)"
 files = "tools/research/mcp-panel/rhai/*.rhai"
@@ -76,6 +85,7 @@ link = "research/mcp-control.md"
 
 [[facts.items]]
 id = "decisions"
+site_only = true
 group = "record"
 label = "architecture decisions (ADRs)"
 files = ".ai/repo/adrs/0*.md"
@@ -83,6 +93,7 @@ link = ".ai/repo/adrs/README.md"
 
 [[facts.items]]
 id = "issues"
+site_only = true
 group = "record"
 label = "planned issues, each with its evidence"
 files = ".ai/repo/project/issues/*.yaml"
@@ -90,6 +101,7 @@ link = ".ai/repo/project/README.md"
 
 [[facts.items]]
 id = "knowledge"
+site_only = true
 group = "record"
 label = "knowledge records (curated and candidates)"
 files = ".ai/repo/knowledge/*/*.md"
@@ -181,10 +193,11 @@ outputs = ["README.md", "docs/atlas/hero-light.svg", "docs/atlas/hero-dark.svg"]
 sync = ["tools/research/atlas/atlas", "render"]
 check = ["tools/research/atlas/atlas", "render", "--check"]
 
-# The capability matrix promises a `path:line` for every code path: each is cited anchored
-# (`path:line:Symbol`) and must still hold its symbol on master. `sync` moves a line whose symbol
-# moved when its new line is unambiguous; a symbol that is gone, or moved ambiguously, fails until a
-# person edits the row.
+# The capability matrix promises one line for every code path, named by symbol (`path:Symbol`, or
+# `path:Symbol@text` where the symbol is on several lines) and never by number, so a change above a
+# cited symbol rewrites no cell and two pull requests never conflict over it. `check` fails on a
+# citation that names no line or several, or carries a number; `sync` rewrites a legacy
+# `path:line:Symbol` into the form that names the same line (tools/knowledge/README.md).
 [[generators.items]]
 id = "capability-matrix-refs"
 outputs = ["research/capability-matrix.md"]

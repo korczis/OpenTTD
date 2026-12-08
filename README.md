@@ -782,32 +782,20 @@ Everything else is proven on loopback; a remote person joining over the internet
 
 ## Counted from the source
 
-Each number and chart is counted from the tracked files whenever the documents are regenerated
+Each number is counted from the tracked files whenever the documents are regenerated
 (`tools/surfaces/surfaces sync`, declared in [`surfaces.toml`](surfaces.toml)), so it cannot drift
-from the code. The right-hand column says what was counted.
+from the code. The right-hand column says what was counted. The counts that nearly every pull
+request changes (`site_only` in `surfaces.toml`) are counted on the
+[site's overview](https://korczis.github.io/OpenTTD/) when it is built and not committed here,
+where every open branch would write its own number into the same line.
 
 <!-- surfaces:begin facts -->
 | Count | What | Counted from |
 |---|---|---|
 | **146** | [game commands, each an MCP tool an agent can call (`openttd.cmd.*`)](research/mcp-api.md) | `DEF_CMD_TRAIT\(Commands::` in `src/*_cmd.h` |
 | **24** | [live MCP resources (`openttd://…`): map, towns, stations, vehicles, companies, …](research/prismatic-mcp/07-resource-catalog.md) | `^\s*\{"openttd://` in `src/prismatic_mcp/prismatic_mcp_server.cpp` |
-| **71** | [unit test cases for the MCP server (Catch2, `[prismatic_mcp]`)](research/prismatic-mcp/09-testing.md) | `^TEST_CASE\(` in `src/tests/test_prismatic_mcp.cpp` |
 | **80** | [recorded bot-vs-bot duels, each with its JSON and its write-up](tools/research/mcp-duel) | tracked files `research/results/duel-*.json` |
-| **71** | [research tools and checks (`tools/research/*`, shell and Python)](research/tooling.md) | tracked files `tools/research/*` |
 | **13** | [Rust programs: panel, hub, planner, Rhai runner, coverage, …](research/mcp-control.md) | tracked files `tools/research/mcp-rhai/src/bin/*.rs` |
-| **27** | [Rhai scripts that drive a live game (director, narrator, steward, …)](research/mcp-control.md) | tracked files `tools/research/mcp-panel/rhai/*.rhai` |
-| **40** | [architecture decisions (ADRs)](.ai/repo/adrs/README.md) | tracked files `.ai/repo/adrs/0*.md` |
-| **224** | [planned issues, each with its evidence](.ai/repo/project/README.md) | tracked files `.ai/repo/project/issues/*.yaml` |
-| **101** | [knowledge records (curated and candidates)](.ai/repo/knowledge/README.md) | tracked files `.ai/repo/knowledge/*/*.md` |
-<!-- surfaces:end facts -->
-
-<!-- surfaces:begin facts group=tooling as=pie -->
-```mermaid
-pie showData title Counted from the sources: tooling
-    "research tools and checks (tools/research/, shell and Python)" : 71
-    "Rust programs: panel, hub, planner, Rhai runner, coverage, …" : 13
-    "Rhai scripts that drive a live game (director, narrator, steward, …)" : 27
-```
 <!-- surfaces:end facts -->
 
 ## How it compares
@@ -1363,7 +1351,7 @@ itself (generated):
 | [Experiment report: baseset-prerequisite-macos](research/baseset-prerequisite-macos.md) | The four regression ctest cases (regression_regression, regression_stationlist, regression_gs, regression_gs_compat) require a base graphics set to be installed, even though they run headless (-vnull -snull -mnull).... |
 | [Battle brain and live tuner](research/battle-brain.md) | RESEARCH-ONLY. Self-improvement in two loops, both fed from the LAN battle's recorded data: |
 | [Battle post-mortem](research/battle-postmortem.md) | RESEARCH-ONLY. After each round of the LAN AI battle, the post-mortem answers where each contestant loses, and PrismaticAI above all. battle.py already writes a post-mortem per match into its machine store.... |
-| [Capability matrix: what every capability runs on today](research/capability-matrix.md) | RESEARCH-ONLY. One row per capability of this fork: who owns it, the code that does it (cited as path:line:Symbol), what it reads from a live game, what happens when that input or its engine is missing, where its... |
+| [Capability matrix: what every capability runs on today](research/capability-matrix.md) | RESEARCH-ONLY. One row per capability of this fork: who owns it, the code that does it (cited as path:Symbol, a line named by its symbol), what it reads from a live game, what happens when that input or its engine is... |
 | [Config evolution: from a lost game to a tested settings proposal](research/config-evolution-loop.md) | RESEARCH-ONLY. battle.py evolve closes the loop from "PrismaticAI falls behind" to a settings change that was tested before anyone was asked to approve it. A trigger (the gap watch, the strategy review, or a live... |
 | [Control loops audit: why nothing reacted while we fell behind](research/control-loops-audit.md) | RESEARCH-ONLY. A read-only audit of the owner's live game of 2026-11-22/23 (panel :8800, server :3979, MCP :8731), made on 2026-11-23. Company 0 (company 1 in the game) runs PrismaticAI; company 1 runs AAAHogEx, the... |
 | [Co-play: the owner and the bot in one company](research/coplay.md) | RESEARCH-ONLY, UNSTABLE. A server-side join policy behind OPTION_RESEARCH_INSTRUMENTATION. Default off. |
