@@ -35,8 +35,27 @@ explain it:
   turn right before the far station were therefore never compared with their neighbours.
 - **A re-plan around a refused piece started blind.** It started as if from a straight platform,
   so its first new corner could make a 90-degree turn with the last piece already laid.
+  - The fix of 2026-11-18 passed the move into the re-plan's start tile (`from_in`), except for a
+    re-plan of a re-plan that failed at its own first tile. That one started blind again: on seed
+    930967890 the second re-plan of a double track's second track (WOOD Pronhattan Forest -
+    Dindinghall Sawmill) laid corners on tiles 28373 and 28117 that turn the same way. Every train
+    of the line was lost on its way back; one was reported at the far terminus, where its
+    pathfinder first found no way home. Since 2026-11-22 `BuildRailAlong` takes the move into its
+    start (`a_in`) and passes it on.
+  - `AIRail.AreTilesConnected` reports two such corners as joined, so `VerifyRailLine` and the
+    repair walk (`events.nut` `RailWalk`) passed the line. `RailLineTurns90` walks a laid line for
+    the turn itself, before any train is bought and on every lost or stuck train.
 - **Depots were joined to the line on any tile, corners included.** The two joining pieces then
   meet the line's own corner at 90 degrees, and a train leaving the depot may take neither way.
+  - A straight piece was not enough either. Next to a corner that turns back toward the depot's
+    side, the joining corner and that corner turn the same way. On seed 930967890 (WOOD Hartburg
+    Forest - Pronhattan Sawmill, depot 43548) and seed 1814625749 (LVST Plunfingfield Farm -
+    Parnwell Factory, depot 21843) the only way from such a depot to the first station was that
+    turn, so a train bought there was lost at the depot's front tile. Since 2026-11-22
+    `BuildRailDepotBeside` checks both joining corners with `Turns90`, and `DepotExitTurns90`
+    makes the repair path (`events.nut` `RepairDepot`) place a new depot instead of such a one.
+  - On a double track the depot beside the line now stands beside track B. A train leaving onto
+    the one-way track A could reach its first station only after the far one.
 - **One platform per station limited a line to one train.** Two trains on one track without
   signals would meet head-on, so capacity could grow only by wagons.
 
@@ -66,8 +85,8 @@ flowchart LR
 | Straight through each throat's first line tile (`L0`) and into the far one | `FindRailPath` `from_straight` / `to_straight`, `ExitLeadsOn(…, straight)` | The second platform joins the line by a sideways move (M2 to M). A corner on `L0` toward its side would be a 90-degree turn on the second platform's route only, invisible from the main one (found by Codex's independent review, 2026-11-18) |
 | A path signal on each platform's exit (`T1m`, `T1s`) | `BuildThroat` | A train leaves only when it can reserve its whole way into a free platform at the other end (a dead end counts as a safe position, `pbs.cpp` `IsSafeWaitingPosition`). It never waits on the single track, so up to `trains_max` = the smaller end's platforms share it with no passing loop |
 | A search's node budget follows its distance | `FindRailPath` (`RAIL_NODES_PER_TILE` 200 a tile, at least 2000, at most 150000; track B twice track A's nodes) | A search that cannot reach its goal tries every tile it can reach first: 202 to 331 game days each on seeds 930967890, 1814625749 and 4242, one a re-plan between tiles ten apart, and on the fitness seed the planned bot's money sat idle for fifteen months. The 42 searches that found their line there used at most 148 nodes a tile (median 66). Each search now logs its nodes and game days |
-| The laid line is walked | `VerifyRailLine` (`AIRail.AreTilesConnected`) | A gap shows up as a warning with its tile, never as a lost train. A missing piece is laid once more |
-| The depot behind a platform's dead end | `BuildRailDepotBehind` | Trains reach it through their own platform and leave inside the signals. As a fallback, beside a straight piece only (`BuildRailDepotBeside`) |
+| The laid line is walked | `VerifyRailLine` (`AIRail.AreTilesConnected`), `RailLineTurns90` | A gap shows up as a warning with its tile, never as a lost train. A missing piece is laid once more. A 90-degree turn, which `AreTilesConnected` counts as joined, stops the line: no train on it, and a second track holding one is removed again |
+| The depot behind a platform's dead end | `BuildRailDepotBehind` | Trains reach it through their own platform and leave inside the signals. As a fallback, beside a straight piece only (`BuildRailDepotBeside`) whose neighbours turn no corner back toward the depot (`Turns90`), on a double track beside track B |
 | Platform length and wagons from demand | `PlatformPlan` | `wagons = ceil(supply × trip_days / 30 / trains / capacity)`, where the trip is both ways at the locomotive's speed (0.036 tiles a day per km/h) plus a week at the stations. The platform holds the locomotive and the wagons at half a tile each, capped by `vehicle.max_train_length` and `station.station_spread`. `BuildTrain` checks the real length (`AIVehicle.GetLength`) |
 
 ## The steward: each line as desired state
