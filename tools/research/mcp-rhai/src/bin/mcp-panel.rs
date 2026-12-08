@@ -50,6 +50,8 @@ mod panel_mesh;
 mod panel_events;
 #[path = "../panel_results.rs"]
 mod panel_results;
+#[path = "../panel_bench.rs"]
+mod panel_bench;
 #[path = "../panel_scripts.rs"]
 mod panel_scripts;
 #[path = "../rhai_catalogue.rs"]
@@ -68,6 +70,8 @@ mod panel_realworld;
 mod panel_mesh_page;
 #[path = "../panel_store.rs"]
 mod panel_store;
+#[path = "../service_eval.rs"]
+mod service_eval;
 #[path = "../store_sql.rs"]
 #[allow(dead_code)] // battle-postmortem's files are embedded with the store's
 mod store_sql;
