@@ -778,6 +778,23 @@ mod tests {
         out.iter().map(|x| x.to_string()).collect()
     }
 
+    #[test]
+    fn rail_record_protocol_does_not_parse_lifecycle_prose_or_poison_the_batch() {
+        let v = rail(r#"
+            for text in ["11 closed: COAL A - B, 20 tiles cleared", "14 closing: train 8 to the depot to be sold",
+                         "1: train 8 keeps its 3 wagons and runs again", ": label=x|a=1|b=2",
+                         "0: label=x|a=1|b=2", "999999999999999999999999: label=x|a=1|b=2",
+                         "1: label=x|a=no|b=2", "1: label=x|a=-1|b=2", "1: label=x|a=1",
+                         "1: label=x|a=1|b=2|first=bad"] {
+                if rl::parse_record(`PrismaticAI: rail line ${text}`) != () { throw text; }
+                ev.push(#{ data: #{ company: 0, text: `PrismaticAI: rail line ${text}` } });
+            }
+            let r = rl::parse_record("PrismaticAI: rail line 2: label=x|a=1|b=2|unknown=future text|state=closing|first=23|restored=1|reason=target zero");
+            [rl::records_from_events(ev).len(), r.state, r.first, r.restored, r.reason, r.unknown == ()]
+        "#);
+        assert_eq!(v, ["2", "closing", "23", "1", "target zero", "true"]);
+    }
+
     /// A record is parsed from its own keys, the newest per company and slot wins, a line takes the
     /// trains whose orders name both stations, other companies' records are not its lines, and a
     /// record's tile finds its station by the station's own tile or else the smallest catchment.

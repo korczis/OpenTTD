@@ -238,7 +238,8 @@ fn counts(groups, company) {
 /// The Majordomus mesh record for a company's new advice, without its body (the caller adds
 /// `body: to_json(...)`, a host function): kind observation, task openttd:<instance>:advice:<company>.
 fn observation(instance, company, groups, date) {
-    #{ kind: "observation", task: `openttd:${instance}:advice:${company}`, scope: [],
+    #{ kind: "observation", task: `openttd:${instance}:advice:${company}`,
+       scope: ["tools/research/prismatic-ai/PrismaticAI/events.nut"],
        title: `OpenTTD ${instance} ${date}: company ${company + 1} advice: ${counts(groups, company)}` }
 }
 

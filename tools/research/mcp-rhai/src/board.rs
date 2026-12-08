@@ -168,7 +168,9 @@ impl Board {
     }
 
     fn call_announce(&mut self, claim: &str, intent: &str) -> Result<(), String> {
-        let mut args = json!({"intent": intent, "scope": []});
+        // The board's claims require a real scope. This bridge reports the research services;
+        // it neither owns the game nor claims the whole repository.
+        let mut args = json!({"intent": intent, "scope": ["tools/research"]});
         if !claim.is_empty() { args["claim"] = json!(claim); }
         self.next_id += 1;
         let body = json!({"jsonrpc": "2.0", "id": self.next_id, "method": "tools/call", "params": {"name": "majordomus_announce", "arguments": args}});
@@ -252,6 +254,10 @@ mod tests {
         assert!(b.down_for().is_none());
         b.announce("", "self").unwrap();
         let bodies = fake.bodies();
+        for body in bodies.iter().filter(|b| b.contains("majordomus_announce")) {
+            let body: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["params"]["arguments"]["scope"], json!(["tools/research"]));
+        }
         assert!(bodies[0].contains("\"initialize\""), "{bodies:?}");
         for said in ["\"m1\"", "\"e1\"", "\"self\""] {
             assert!(bodies.iter().any(|x| x.contains(said)), "every claim is said again on the new server: {said} in {bodies:?}");
