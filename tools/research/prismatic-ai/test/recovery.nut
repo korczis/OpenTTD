@@ -1,0 +1,25 @@
+local bot = PrismaticAI();
+bot.self_targets = {[1] = {trains = 0, wagons = -1}};
+bot.selling = {}; bot.resizing = {}; bot.lost = {};
+local line = {closed = false, restored = 0};
+RAIL_LINES.push(line);
+// Before the fix this enters the purchasing path: the only target it read was the setting (-1).
+bot.KeepLinesServed(5000);
+check(line.restored == 0, "an internally closed line must not buy a replacement");
+SETTINGS.line1_trains <- 2;
+check(bot.EffectiveTarget(1, "trains") == 2, "explicit external target wins");
+line.closing <- true;
+bot.KeepLinesServed(5000);
+check(line.restored == 0, "an already closing line cannot be resurrected by a target change");
+delete line.closing;
+line.broken <- "cut";
+bot.KeepLinesServed(5000);
+delete line.broken;
+line.closed = true;
+bot.KeepLinesServed(5000);
+line.closed = false; line.restored = 2;
+bot.KeepLinesServed(5000);
+check(bot.EffectiveTarget(2, "trains") == -1, "absent targets preserve the default");
+bot.steward_on = false;
+delete SETTINGS.line1_trains;
+check(bot.EffectiveTarget(1, "trains") == -1, "disabled steward cannot supply a stale target");
