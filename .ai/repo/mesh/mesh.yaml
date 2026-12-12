@@ -27,6 +27,7 @@ rendezvous:
     - http://100.65.22.118:8791
     - http://100.120.245.51:8791
     - http://100.108.237.68:8791
+    - http://100.122.140.61:8791
   interval_seconds: 30
 tailscale:
   enabled: true
@@ -38,3 +39,4 @@ trust:
     - aaadec268d02d8d43bfa3c3a7a5aacf8f3d80308fcbc513913f5d74d079621f7  # aaba18ea iMac (imac-4)
     - f945cae627707f2df99d292285414e40635e2baa5ae3b1a5243ab854334fe6e9  # 9d652b2c jetson (hub)
     - 7cf4caea612d67ac8b75ea090acd8a9d1c0051d53aac3fcfd18ee59ca8aedf4c  # 25c9758f lundra (hub)
+    - d4b457524f3a53df3ed708730f67bcab621b58d13e3ea9364c31e0a6abecadb2  # 9bf817d5 rpi4 (hub)
