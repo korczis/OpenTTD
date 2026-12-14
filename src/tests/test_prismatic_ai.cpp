@@ -1,4 +1,7 @@
 /* RESEARCH-ONLY: execute the actual PrismaticAI Squirrel functions with deterministic API doubles. */
+
+/** @file test_prismatic_ai.cpp Tests that run PrismaticAI's own Squirrel functions against deterministic API doubles. */
+
 #include "../stdafx.h"
 
 #ifdef OTTD_PRISMATIC_MCP_SERVER
