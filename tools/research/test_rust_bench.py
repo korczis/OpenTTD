@@ -370,6 +370,7 @@ class HostAndBaseline(Scratch):
         self.assertEqual(rec["host"]["name"], "named")
 
     def test_check_without_a_baseline_is_not_run_before_anything_is_built(self):
+        osn = rb.host_of("x")["os"]  # the runner's own OS name, not the author's
         marker = self.called()
         code, out, _ = self.main("check")
         self.assertEqual(code, rb.EXIT_NOT_RUN, out)
@@ -380,13 +381,13 @@ class HostAndBaseline(Scratch):
         marker.unlink()
         code, out, _ = self.main("check", "--host", "h2")
         self.assertEqual(code, rb.EXIT_NOT_RUN, out)
-        self.assertIn(f"no committed record of host h2 (macos, {os.cpu_count()} CPUs)", out)
-        self.assertIn(f"committed hosts: h1 (macos, {os.cpu_count()} CPUs)", out)
+        self.assertIn(f"no committed record of host h2 ({osn}, {os.cpu_count()} CPUs)", out)
+        self.assertIn(f"committed hosts: h1 ({osn}, {os.cpu_count()} CPUs)", out)
         self.assertIn("`git config rust-bench.host <name>`", out)
         self.assertFalse(marker.exists())
         code, out, _ = self.main("check")
         self.assertEqual(code, 0, out)
-        self.assertIn("rust-bench check: host h1 (macos", out)
+        self.assertIn(f"rust-bench check: host h1 ({osn}", out)
         self.assertIn("from RUST_BENCH_HOST", out)
         self.assertIn("bench", marker.read_text())
 
