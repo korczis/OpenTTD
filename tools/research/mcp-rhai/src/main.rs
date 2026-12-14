@@ -4,7 +4,14 @@
 //! JSON-RPC, resources, OpenTTD console commands, and the approval-gated pause. It talks to the
 //! panel's loopback API, so it never sees the bearer token.
 //!
-//! Usage: mcp-rhai [--panel http://127.0.0.1:8800] [--hub URL] (<script.rhai> | -e '<script>')
+//! Usage: mcp-rhai [--panel http://127.0.0.1:8800] [--panel-token-file FILE] [--hub URL]
+//!                 [--exit-with-parent] [--give-up SECS] [--pidfile PATH] (<script.rhai> | -e '<script>')
+//!
+//! A helper that loops for ever (director, narrator, steward, ask relay) never outlives what it
+//! serves (src/daemon.rs): with --exit-with-parent it stops when the process that started it is gone,
+//! with --give-up it stops when the panel's /api/status has not answered for that many seconds, both
+//! with exit status 4; --pidfile refuses a second copy (exit status 5) and is removed when it stops.
+//! Found 2026-11-23: helpers ran 6.5 h under pid 1 after their stack had stopped.
 //!
 //! Functions a script gets:
 //!   rpc(method)  rpc(method, params)  -> map   raw MCP JSON-RPC answer
@@ -82,6 +89,8 @@ mod graph;
 mod plan;
 pub mod mesh_records;
 mod prismatic;
+#[cfg(test)]
+mod gap_watch_tests;
 
 use rhai::{Dynamic, Engine, EvalAltResult, Map};
 use serde_json::{json, Value};
@@ -458,15 +467,24 @@ fn derive(e: &mut Engine, panel: &Panel) -> (Vec<String>, Vec<String>) {
             None => to_dyn(v),
         }
     };
-    if let Ok(cat) = panel.get("/api/catalogue").and_then(from_dyn) {
-        for t in cat.pointer("/tools/result/tools").and_then(Value::as_array).into_iter().flatten() {
-            let Some(name) = t.get("name").and_then(Value::as_str) else { continue };
-            let (p1, n1) = (panel.clone(), name.to_string());
-            e.register_fn(ident(name), move |args: Map| -> R<Dynamic> { call(&p1, &n1, from_dyn(Dynamic::from_map(args))?) });
-            let (p0, n0) = (panel.clone(), name.to_string());
-            e.register_fn(ident(name), move || -> R<Dynamic> { call(&p0, &n0, json!({})) });
-            tools.push(ident(name));
-        }
+    // A game the panel runs may not answer yet (a service started right after the panel came up):
+    // wait for it rather than run without its functions. No game: nothing to wait for.
+    let wait = match panel.get("/api/status").and_then(from_dyn) {
+        Ok(Value::Object(st)) if st.get("server_running").and_then(Value::as_bool) == Some(true) => derive_wait(),
+        _ => Duration::ZERO,
+    };
+    let names = until_listed("the game's MCP tools", wait, || {
+        panel.get("/api/catalogue").and_then(from_dyn).ok().map(|cat: Value| {
+            cat.pointer("/tools/result/tools").and_then(Value::as_array).into_iter().flatten()
+                .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string)).collect()
+        }).unwrap_or_default()
+    });
+    for name in names {
+        let (p1, n1) = (panel.clone(), name.clone());
+        e.register_fn(ident(&name), move |args: Map| -> R<Dynamic> { call(&p1, &n1, from_dyn(Dynamic::from_map(args))?) });
+        let (p0, n0) = (panel.clone(), name.clone());
+        e.register_fn(ident(&name), move || -> R<Dynamic> { call(&p0, &n0, json!({})) });
+        tools.push(ident(&name));
     }
     // One function per operation of the panel's own OpenAPI document (api_<operationId>): every
     // route the panel declares, and every route it derives from the catalogue, is callable here.
@@ -493,21 +511,48 @@ fn derive(e: &mut Engine, panel: &Panel) -> (Vec<String>, Vec<String>) {
         }
     }
     let mut commands = Vec::new();
-    if let Ok(out) = panel.post("/api/console", json!({"command": "list_cmds", "wait": 1.0})).and_then(from_dyn) {
-        for line in out.get("output").and_then(Value::as_array).into_iter().flatten() {
-            let Some(cmd) = line.as_str().map(str::trim) else { continue };
-            if cmd.is_empty() || !cmd.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
-                continue;
-            }
-            let fname = format!("con_{}", ident(cmd));
-            let (p0, c0) = (panel.clone(), cmd.to_string());
-            e.register_fn(fname.clone(), move || -> R<Dynamic> { console_lines(&p0, &c0) });
-            let (p1, c1) = (panel.clone(), cmd.to_string());
-            e.register_fn(fname.clone(), move |args: &str| -> R<Dynamic> { console_lines(&p1, &format!("{c1} {args}")) });
-            commands.push(fname);
-        }
+    let cmds = until_listed("the game's console commands", wait, || {
+        panel.post("/api/console", json!({"command": "list_cmds", "wait": 1.0})).and_then(from_dyn).ok().map(|out: Value| {
+            out.get("output").and_then(Value::as_array).into_iter().flatten()
+                .filter_map(|l| l.as_str().map(str::trim))
+                .filter(|c| !c.is_empty() && c.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+                .map(str::to_string).collect()
+        }).unwrap_or_default()
+    });
+    for cmd in cmds {
+        let fname = format!("con_{}", ident(&cmd));
+        let (p0, c0) = (panel.clone(), cmd.clone());
+        e.register_fn(fname.clone(), move || -> R<Dynamic> { console_lines(&p0, &c0) });
+        let (p1, c1) = (panel.clone(), cmd.clone());
+        e.register_fn(fname.clone(), move |args: &str| -> R<Dynamic> { console_lines(&p1, &format!("{c1} {args}")) });
+        commands.push(fname);
     }
     (tools, commands)
+}
+
+/// How long derive() waits for a running game to answer (its MCP tools, list_cmds) before the
+/// script starts without those functions: $PRISMATIC_RHAI_DERIVE_WAIT_S, default 60 s. A service
+/// the panel started right after it came up used to run with no con_* at all ("Function not
+/// found" on con_say until it was restarted).
+fn derive_wait() -> Duration {
+    Duration::from_secs(std::env::var("PRISMATIC_RHAI_DERIVE_WAIT_S").ok().and_then(|v| v.parse().ok()).unwrap_or(60))
+}
+
+/// `fetch` again every 2 s until it lists something or `wait` has passed; the last list (empty
+/// when nothing answered, said on stderr, since the script then lacks `what`).
+fn until_listed<T>(what: &str, wait: Duration, mut fetch: impl FnMut() -> Vec<T>) -> Vec<T> {
+    let start = std::time::Instant::now();
+    loop {
+        let got = fetch();
+        let left = wait.saturating_sub(start.elapsed());
+        if !got.is_empty() || left.is_zero() {
+            if got.is_empty() && !wait.is_zero() {
+                eprintln!("mcp-rhai: {what}: none listed within {} s; the script runs without them", wait.as_secs());
+            }
+            return got;
+        }
+        std::thread::sleep(left.min(Duration::from_secs(2)));
+    }
 }
 
 fn console_lines(panel: &Panel, command: &str) -> R<Dynamic> {
@@ -589,6 +634,101 @@ pub(crate) fn host_as(base: &str, hub: Option<&str>, token: Option<String>) -> E
     engine
 }
 
+const USAGE: &str =
+    "usage: mcp-rhai [--panel URL] [--panel-token-file FILE] [--hub URL] [--exit-with-parent] [--give-up SECS] [--pidfile PATH] (<script.rhai> | -e '<script>')";
+
+/// What keeps a helper from outliving what it serves: its parent, the panel answering, its pidfile.
+#[derive(Debug, Default, PartialEq)]
+struct Guard {
+    exit_with_parent: bool,
+    give_up: Option<Duration>,
+    pidfile: Option<std::path::PathBuf>,
+}
+
+impl Guard {
+    /// Take --exit-with-parent, --give-up SECS and --pidfile PATH out of `args`.
+    fn take(args: &mut Vec<String>) -> Result<Guard, String> {
+        let mut g = Guard::default();
+        if let Some(i) = args.iter().position(|a| a == "--exit-with-parent") {
+            args.remove(i);
+            g.exit_with_parent = true;
+        }
+        if let Some(i) = args.iter().position(|a| a == "--give-up") {
+            let secs = args.get(i + 1).and_then(|v| v.parse::<f64>().ok()).filter(|v| *v > 0.0 && v.is_finite())
+                .ok_or("--give-up needs a number of seconds above 0")?;
+            args.drain(i..=i + 1);
+            g.give_up = Some(Duration::from_secs_f64(secs));
+        }
+        if let Some(i) = args.iter().position(|a| a == "--pidfile") {
+            let path = args.get(i + 1).filter(|p| !p.is_empty()).ok_or("--pidfile needs a path")?.clone();
+            args.drain(i..=i + 1);
+            g.pidfile = Some(path.into());
+        }
+        Ok(g)
+    }
+}
+
+/// The pidfile this helper holds, released by `stop` (process::exit runs no destructors).
+static PIDFILE: std::sync::Mutex<Option<board::daemon::Pidfile>> = std::sync::Mutex::new(None);
+
+/// Release the pidfile, say why on stderr when there is a reason, and exit with `code`.
+fn stop(code: i32, why: Option<&str>) -> ! {
+    if let Some(why) = why {
+        eprintln!("mcp-rhai: {why}");
+    }
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    drop(PIDFILE.lock().map(|mut p| p.take()));
+    std::process::exit(code)
+}
+
+/// Why a guarded helper stops now: the first thing its watch finds gone, else a panel that has not
+/// answered for `give_up` (`down`: how long it has failed without an answer in between).
+fn stop_reason(gone: Option<String>, give_up: Option<Duration>, down: Option<Duration>, base: &str) -> Option<String> {
+    if let Some(g) = gone {
+        return Some(format!("{g}; stopping"));
+    }
+    match (give_up, down) {
+        (Some(limit), Some(d)) if d >= limit => {
+            Some(format!("the panel {base} has not answered for {} s; stopping", d.as_secs()))
+        }
+        _ => None,
+    }
+}
+
+/// Claim the pidfile and start the watch thread that stops this process (exit 4) when its parent
+/// is gone or the panel stopped answering. Nothing at all without a guard flag.
+fn guard(g: &Guard, base: &str) {
+    use board::daemon::{Backoff, Pidfile, Watch};
+    use std::time::Instant;
+    if let Some(path) = &g.pidfile {
+        match Pidfile::claim(path) {
+            Ok(p) => *PIDFILE.lock().unwrap_or_else(|e| e.into_inner()) = Some(p),
+            Err(e) => stop(5, Some(&e)),
+        }
+    }
+    if !g.exit_with_parent && g.give_up.is_none() {
+        return;
+    }
+    let watch = if g.exit_with_parent { Watch::default().with_parent() } else { Watch::default() };
+    let (give_up, base) = (g.give_up, base.to_string());
+    std::thread::spawn(move || {
+        let mut tries = Backoff::new(Duration::from_millis(500), Duration::from_secs(5));
+        loop {
+            let now = Instant::now();
+            if give_up.is_some() && tries.ready(now) {
+                match ureq::get(&format!("{base}/api/status")).timeout(Duration::from_secs(3)).call() {
+                    Ok(_) | Err(ureq::Error::Status(..)) => tries.succeeded(),
+                    Err(_) => tries.failed(now),
+                }
+            }
+            if let Some(why) = stop_reason(watch.gone(), give_up, tries.down_for(Instant::now()), &base) {
+                stop(4, Some(&why));
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+}
+
 /// A token or secret kept in a file only its owner reads: the trimmed text of `path`. Err for a file
 /// that cannot be read, is empty, or that its group or others may read (a secret must not be).
 pub(crate) fn read_secret_file(path: &str) -> Result<String, String> {
@@ -620,9 +760,16 @@ fn main() {
         std::process::exit(2);
     });
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("usage: mcp-rhai [--panel URL] [--panel-token-file FILE] [--hub URL] (<script.rhai> | -e '<script>')");
+        println!("{USAGE}");
         return;
     }
+    let guarded = match Guard::take(&mut args) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("mcp-rhai: {e}");
+            std::process::exit(2);
+        }
+    };
     let mut base = "http://127.0.0.1:8800".to_string();
     if let Some(i) = args.iter().position(|a| a == "--panel") {
         if i + 1 >= args.len() {
@@ -651,19 +798,18 @@ fn main() {
             }
         },
         _ => {
-            eprintln!("usage: mcp-rhai [--panel URL] [--panel-token-file FILE] [--hub URL] (<script.rhai> | -e '<script>')");
+            eprintln!("{USAGE}");
             std::process::exit(2);
         }
     };
+    guard(&guarded, &base);
     let engine = host_as(&base, hub.as_deref(), token);
     match engine.eval::<Dynamic>(&script) {
         Ok(v) if !v.is_unit() => println!("{v}"),
         Ok(_) => {}
-        Err(e) => {
-            eprintln!("mcp-rhai: {e}");
-            std::process::exit(1);
-        }
+        Err(e) => stop(1, Some(&e.to_string())),
     }
+    stop(0, None)
 }
 
 // The capital watch's tests (mcp-panel/rhai/capital_watch.rhai), a file of their own.
@@ -703,6 +849,36 @@ mod tests {
         assert_eq!(p.request("GET", "/api/status").header(super::RUN_TOKEN_HEADER), Some("t0ken"));
         let p = super::Panel { base: "http://127.0.0.1:9".into(), token: None };
         assert_eq!(p.request("GET", "/api/status").header(super::RUN_TOKEN_HEADER), None);
+    }
+
+    #[test]
+    fn the_guard_flags_are_taken_out_of_the_arguments() {
+        use super::Guard;
+        let mut a: Vec<String> = ["--panel", "u", "--exit-with-parent", "--give-up", "20", "--pidfile", "/t/x.pid", "s.rhai"]
+            .map(String::from).to_vec();
+        let g = Guard::take(&mut a).unwrap();
+        assert_eq!(g, Guard { exit_with_parent: true, give_up: Some(std::time::Duration::from_secs(20)), pidfile: Some("/t/x.pid".into()) });
+        assert_eq!(a, ["--panel", "u", "s.rhai"]);
+        let mut none: Vec<String> = vec!["-e".into(), "1".into()];
+        assert_eq!(Guard::take(&mut none).unwrap(), Guard::default());
+        for bad in [&["--give-up"][..], &["--give-up", "0"], &["--give-up", "x"], &["--pidfile"], &["--pidfile", ""]] {
+            let mut a: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
+            assert!(Guard::take(&mut a).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_guard_stops_on_a_gone_parent_or_a_panel_silent_past_its_limit() {
+        use super::stop_reason;
+        use std::time::Duration;
+        let s = Duration::from_secs;
+        assert_eq!(stop_reason(None, None, Some(s(999)), "u"), None, "no --give-up: a silent panel is no reason");
+        assert_eq!(stop_reason(None, Some(s(20)), None, "u"), None, "the panel answers");
+        assert_eq!(stop_reason(None, Some(s(20)), Some(s(19)), "u"), None);
+        assert_eq!(stop_reason(None, Some(s(20)), Some(s(20)), "http://p").as_deref(),
+                   Some("the panel http://p has not answered for 20 s; stopping"));
+        assert_eq!(stop_reason(Some("its parent (pid 7) is gone".into()), Some(s(20)), None, "u").as_deref(),
+                   Some("its parent (pid 7) is gone; stopping"));
     }
 
     #[test]
@@ -1227,6 +1403,8 @@ mod tests {
                 "openttd://depots" => super::to_dyn(w["depots"].clone()),
                 "openttd://map/ways" => super::to_dyn(w["ways"].clone()),
                 "openttd://map" => super::to_dyn(w["map"].clone()),
+                // The owner co-plays company 0 as the registered approver (ttd::owner_company()).
+                "openttd://approvals" => super::to_dyn(json!({"data": {"approver_companies": [{"company": 0, "client_id": 2}]}})),
                 other => Err(format!("unexpected read {other}").into()),
             }
         });
@@ -1344,6 +1522,7 @@ mod tests {
             match uri {
                 "openttd://game/state" => super::to_dyn(json!({"game_tick": tick, "game_date": format!("1951-01-{:02}", n + 1)})),
                 "openttd://stations" => super::to_dyn(json!({"data": {"stations": [{"owner": 0}, {"owner": 0}, {"owner": 1}]}})),
+                "openttd://approvals" => super::to_dyn(json!({"data": {"approver_companies": [{"company": 0, "client_id": 2}]}})),
                 "openttd://companies" => super::to_dyn(json!({"data": {"companies": [
                     {"id": 0, "name": "Owner Co", "money": 9000, "fleet": {"train": 1, "road": 25, "ship": 0, "aircraft": 6}},
                     {"id": 1, "name": "Rival", "money": 90000, "fleet": {"train": 0, "road": 10 + n, "ship": 0, "aircraft": 0}}]}})),
@@ -1371,9 +1550,19 @@ mod tests {
         });
         let t = said.clone();
         e.register_fn("con_say", move |text: &str| { t.lock().unwrap().push(text.to_string()); });
+        let printed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let p = printed.clone();
+        e.on_print(move |s| p.lock().unwrap().push(s.to_string()));
         let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../mcp-panel/rhai/watchdog.rhai")).unwrap();
         e.run(&script).unwrap();
 
+        // A line every round: the heartbeat its `// stall:` declaration needs, and what it found;
+        // before them, once, the cold start and where it came from (here the declared fallback).
+        let printed = printed.lock().unwrap();
+        assert_eq!(printed.len(), 7, "the start line, the cold start and one per round: {printed:?}");
+        assert_eq!(printed[1], "watchdog: cold start 7 day(s), fallback: the store did not answer");
+        assert_eq!(printed[2], "watchdog 1951-01-01: threshold 7 day(s), stalled: none");
+        assert_eq!(printed[6], "watchdog 1951-01-05: threshold 7 day(s), stalled: Owner Co (40 d)");
         assert_eq!(*looks.lock().unwrap(), 4, "five rounds, a sleep between each");
         let shared = shared.lock().unwrap();
         let w0 = &shared["watchdog.0"];
@@ -1393,6 +1582,59 @@ mod tests {
         let said = said.lock().unwrap();
         assert_eq!(said.len(), 1, "the owner's company is told once per stall: {said:?}");
         assert!(said[0].starts_with("\"[watchdog] Owner Co: nothing built or bought for 10 game day(s) (threshold 7): 1 approval(s) wait"), "{}", said[0]);
+    }
+
+    /// derive()'s wait for a game that does not answer yet: it asks again until something is
+    /// listed, gives up after the wait with what it last got, and never waits without a game.
+    #[test]
+    fn until_listed_asks_again_until_the_game_answers_and_gives_up_after_the_wait() {
+        use std::time::Duration;
+        let mut n = 0;
+        let got = super::until_listed("x", Duration::from_secs(30), || { n += 1; if n < 3 { vec![] } else { vec!["con_say"] } });
+        assert_eq!((got, n), (vec!["con_say"], 3), "the third answer lists it");
+        let mut m = 0;
+        let start = std::time::Instant::now();
+        let none: Vec<&str> = super::until_listed("x", Duration::from_millis(300), || { m += 1; vec![] });
+        assert!(none.is_empty() && m >= 2 && start.elapsed() < Duration::from_secs(2), "asked {m} times, then gave up");
+        let mut k = 0;
+        let _: Vec<&str> = super::until_listed("x", Duration::ZERO, || { k += 1; vec![] });
+        assert_eq!(k, 1, "no game: asked once");
+    }
+
+    /// ttd::owner_company(), the one source of the owner's company every service asks: the
+    /// $OWNER_COMPANY override, else where a registered approver plays (openttd://approvals), else
+    /// the first company the panel's AI runs, else (); a failed source is skipped, never fatal, and
+    /// a script-defined function reaches it through the global import.
+    #[test]
+    fn owner_company_is_derived_from_the_override_the_approver_seat_or_the_panel_ai() {
+        use serde_json::{json, Value};
+        use std::sync::{Arc, Mutex};
+        let case = |over: &str, approvals: Option<Value>, ai: &str, running: Value| -> rhai::Dynamic {
+            let mut e = lib_engine();
+            let over = over.to_string();
+            e.register_fn("env", move |name: &str| -> String { if name == "OWNER_COMPANY" { over.clone() } else { String::new() } });
+            let a = Arc::new(Mutex::new(approvals));
+            e.register_fn("read", move |uri: &str| -> super::R<rhai::Dynamic> {
+                match (uri, a.lock().unwrap().clone()) {
+                    ("openttd://approvals", Some(v)) => super::to_dyn(v),
+                    _ => Err(format!("unexpected read {uri}").into()),
+                }
+            });
+            let ai = ai.to_string();
+            e.register_fn("status", move || -> super::R<rhai::Dynamic> { super::to_dyn(json!({"ai": ai.clone()})) });
+            let r = Arc::new(Mutex::new(running));
+            e.register_fn("api_bots", move || -> super::R<rhai::Dynamic> { super::to_dyn(json!({"running": r.lock().unwrap().clone()})) });
+            e.eval::<rhai::Dynamic>("import \"ttd\" as ttd; fn owner() { ttd::owner_company() } owner()").unwrap()
+        };
+        let seat = |c: Value| Some(json!({"data": {"approver_companies": [{"company": c, "client_id": 2}, {"company": 6, "client_id": 3}]}}));
+        let bots = json!([{"id": 4, "ai": "AAAHogEx"}, {"id": 2.0, "ai": "PrismaticAI"}]);
+        assert_eq!(case("5", seat(json!(1)), "PrismaticAI", bots.clone()).as_int().unwrap(), 5, "the override wins");
+        assert_eq!(case("", seat(json!(1)), "PrismaticAI", bots.clone()).as_int().unwrap(), 1, "then the approver's seat, the first one");
+        assert_eq!(case("", seat(json!(3.0)), "", json!([])).as_int().unwrap(), 3, "a float id is an integer");
+        assert_eq!(case("", Some(json!({"data": {"approver_companies": []}})), "PrismaticAI", bots.clone()).as_int().unwrap(), 2,
+                   "no approver plays: the panel's AI, not another bot");
+        assert_eq!(case("", None, "", bots.clone()).as_int().unwrap(), 4, "approvals unreadable, no AI named: the first running bot");
+        assert!(case("", None, "PrismaticAI", json!([])).is_unit(), "nothing known: ()");
     }
 
     /// The threshold follows the data: the start value until MIN_GAPS quiet times, then 1.5 times
@@ -1415,6 +1657,54 @@ mod tests {
         let got: Vec<String> = out.iter().map(|x| x.to_string()).collect();
         assert_eq!(got, vec!["7", "7", "15", "7", "365", "27", "0", "", "true", "true", "20", "false",
                              "nothing that holds it is visible; the bot itself chose to build nothing"]);
+    }
+
+    /// replan's monthly profit (mcp-panel/rhai/replan.rhai): the plan's freight price of a chosen
+    /// line, else the planner's own monthly profit of its option, else the record's realised profit
+    /// per earning line of its mode, else nothing. Game 21647's passenger plan predicted 0 a month
+    /// in every round while 11 of 12 lines earned.
+    #[test]
+    fn replan_prices_an_unpriced_line_at_the_records_realised_profit() {
+        let e = lib_engine();
+        let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../mcp-panel/rhai/replan.rhai")).unwrap();
+        // The script's functions and its constants, not its loop.
+        let fns = e.compile(&script).unwrap().clone_functions_only();
+        let consts: String = script.lines().filter(|l| l.starts_with("const ")).map(|l| format!("{l}\n")).collect();
+        let out: rhai::Array = e.eval_ast(&e.compile(consts + r#"
+            // Company 0 (game 21647, 2000-09-12): six rail lines, one of them of two trains and one
+            // earning nothing, two road lines and a young one, and a line of another company.
+            let v = |owner, t, dests, profit, age| #{ owner: owner, type: t, age: age, profit_last_year: profit,
+                                                      orders: dests.map(|d| #{ destination: d }) };
+            let vs = [v.call(0, "train", [1, 2], 101035, 900), v.call(0, "train", [2, 1], 101035, 800), v.call(0, "train", [3, 4], 192455, 900),
+                      v.call(0, "train", [5, 6], 119870, 900), v.call(0, "train", [7, 8], 70719, 900),
+                      v.call(0, "train", [9, 10], 43915, 900), v.call(0, "train", [11, 12], 0, 900),
+                      v.call(0, "road", [13, 14], 4690, 900), v.call(0, "road", [15, 16], 204.0, 900),
+                      v.call(0, "road", [17, 18], 9999, 100), v.call(1, "aircraft", [19, 20], 391755, 900)];
+            let rec = record_of(0, vs);
+            let line = |mode, from, to, cargo_id| #{ mode: mode, from: #{ id: from, name: "x" }, to: #{ id: to, name: "y" }, cargo_id: cargo_id };
+            let two = line.call("rail", 3, 12, ()); two.vehicles = 2.0;
+            let rail = predicted_monthly([two], #{}, rec);
+            let own = line.call("air", 6, 7, ()); own.monthly_profit = 777.0;
+            let zero = line.call("bus", 8, 9, ()); zero.monthly_profit = 0.0;
+            // Another company's freight line: no price in this company's plan, so nothing, whatever its option says.
+            let theirs = line.call("freight_rail", 8, 9, 1); theirs.monthly_profit = 400.0; theirs.kind = "freight";
+            let mixed = predicted_monthly([line.call("freight_rail", 7, 9, 1), line.call("bus", 1, 2, ()), own, line.call("air", 4, 5, ()), zero, theirs],
+                                          #{ "7>9:1": 5300.4 }, rec);
+            let losing = record_of(0, [v.call(0, "road", [1, 2], -500, 900)]);
+            [rec.lines, rec.earned, rec.by_mode.rail.profit, rec.by_mode.road.lines,
+             realised_monthly(rec, "rail"), realised_monthly(rec, "freight_rail"), realised_monthly(rec, "bus"),
+             type_of(realised_monthly(rec, "air")), type_of(realised_monthly(losing, "bus")),
+             rail.monthly, rail.planner, rail.record, rail.unpriced, rail.earned.rail,
+             mixed.monthly, mixed.planner, mixed.record, mixed.unpriced, mixed.earned.road,
+             predicted_monthly([], #{}, rec).monthly]
+        "#).unwrap().merge(&fns)).unwrap();
+        let v: Vec<String> = out.iter().map(|x| x.to_string()).collect();
+        // Rail per vehicle: 101035 (the two-train line), 192455, 119870, 70719, 43915 over 5 earning
+        // lines and 12: 8799, times the 2 vehicles the chosen option buys. Mixed: 5300 + 203 + 777 +
+        // 203 (a planner price of 0 falls to the record), with the foreign aircraft's line and another
+        // company's freight line unpriced.
+        assert_eq!(v, vec!["8", "7", "629029", "2", "8799", "8799", "203", "()", "()",
+                           "17598", "0", "1", "0", "5", "6483", "2", "2", "2", "2", "0"]);
     }
 
     fn strategy(script: &str) -> Vec<String> {
