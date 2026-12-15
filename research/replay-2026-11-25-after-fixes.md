@@ -48,7 +48,7 @@ trains.
   | `final-15805-0106.sav` | 15805 with its continuation | 1964-11-09 | `38b9e44652` |
   | `autoapprove-incident-0429.sav` | 12609 | not loadable | `283332c3c0` |
   | live `autosave0.sav` of 2026-11-25 03:23 | 21647 | 1990-12-23 | `0504ddabec` |
-  | `final-21647-1992.sav` (on lundra, 2 years) | 21647, the live game's restart | 1992-03-15 | `5107e93b5d` |
+  | `final-21647-1992.sav` (on build-host, 2 years) | 21647, the live game's restart | 1992-03-15 | `5107e93b5d` |
 
 - **Limits.** Two game processes at most, each pair started only while the 1-minute load was
   under 24 and at least 10 GiB was free. The pairs started at loads of 17-23; in between, the
@@ -120,7 +120,7 @@ load. A year's line is logged in January of the next one, so the last replayed y
 
 <!-- open-finding kind=failed -->
 One replay of one code does not separate the two codes on these saves. The same pre-fix code
-`eb0d839ce0` on `deploy-225.sav` was worth 151,321 (0.029) on lundra on 2026-11-24
+`eb0d839ce0` on `deploy-225.sav` was worth 151,321 (0.029) on build-host on 2026-11-24
 ([AI battle README](ai-battle/README.md#the-live-like-arena-and-the-15805-replay)). Here it was
 worth 313,078 (0.055). The two runs differ in binary build and host, so the verdict flips across
 the 0.05 line on noise alone. The `replay` rules judge one run against a fixed threshold, and a
@@ -149,8 +149,8 @@ searches run from the first heartbeat after a load. The live game runs `8f35e359
 not include it. In the live game the panel's capital watch flags hoarding: 30.6 years of income in
 the bank, reinvestment at most 10% for four quarters, `bought=0` and 42.8M idle. The hypothesis
 was that a load stops the purchases and #285 restarts them. To test it, `final-21647-1992.sav`
-(loaded at 1992-03-15) was replayed for two game years on lundra. One run used the PrismaticAI
-of origin/master `f50322d30a` (with #285), the other `8f35e35995`. Lundra's binary was
+(loaded at 1992-03-15) was replayed for two game years on build-host. One run used the PrismaticAI
+of origin/master `f50322d30a` (with #285), the other `8f35e35995`. Build-host's binary was
 `20261122-master-g2a6a616221`, which has the same `src/saveload` and script API as master, with
 the same `-d script=4` wrapper and the live rival tars.
 
@@ -185,6 +185,6 @@ them. Its fallback "trying air route" never built a route.
   autosaves or under `$TMPDIR`.
 - **A second run of each code on `deploy-225.sav`.** It was queued at 04:41 under the same
   limits and never started: the Mac's 1-minute load stayed between 40 and 130 until the queue
-  was stopped at 06:25. `final-21647-1992.sav` was run later on lundra, for two years only
+  was stopped at 06:25. `final-21647-1992.sav` was run later on build-host, for two years only
   (see above). It was not run with the pre-fix `eb0d839ce0`.
 - Six-year horizons were not done. Every run is one per code and save.

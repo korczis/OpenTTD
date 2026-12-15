@@ -38,7 +38,7 @@ evidence:
   - covers: "validation_run"
     type: test
     command: "cargo test --release --offline --manifest-path tools/research/mcp-rhai/Cargo.toml; cargo tree --offline -i zip; gh api 'repos/korczis/OpenTTD/dependabot/alerts?state=open' --jq length"
-    result: "PR #63 (3dbdba818d): duckdb/libduckdb-sys 1.10505.0 -> 1.10506.1, zip 6.0.0 -> 9.8.1 (build-dependency only). Tests on lundra (Linux, libduckdb 1.5.5): 13 suites, 489 passed, 0 failed; on the Mac via majordomus finish: exit 0. Dependabot alerts 1-4 fixed at 2026-11-22T13:30:15Z, open alerts 0. NOT RUN: tools/research/mcp-panel-check (needs a live panel built from master; owner order to stop OpenTTD instances). Renumbered from I0117, which a parallel branch took on master."
+    result: "PR #63 (3dbdba818d): duckdb/libduckdb-sys 1.10505.0 -> 1.10506.1, zip 6.0.0 -> 9.8.1 (build-dependency only). Tests on build-host (Linux, libduckdb 1.5.5): 13 suites, 489 passed, 0 failed; on the Mac via majordomus finish: exit 0. Dependabot alerts 1-4 fixed at 2026-11-22T13:30:15Z, open alerts 0. NOT RUN: tools/research/mcp-panel-check (needs a live panel built from master; owner order to stop OpenTTD instances). Renumbered from I0117, which a parallel branch took on master."
     artifact: "https://github.com/korczis/OpenTTD/pull/63"
     commit: 0147722ea720d4d685b26a2e9736721d968018a2
     recorded_at: 2026-11-22T15:07:17Z

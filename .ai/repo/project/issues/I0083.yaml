@@ -39,8 +39,8 @@ evidence:
     recorded_at: 2026-11-18T06:07:49Z
   - covers: "validation_run"
     type: test
-    command: "python3 -B tools/research/test_mcp_duel.py; lundra-cargo.sh <worktree> test --release -q"
-    result: "18 tests OK (fake panel running duckdb on the bus_sinks.rs schema: 12000 ai.log rows over 3 pages, fallback paths, plan.duel body); lundra 217 passed, 0 failed, all targets"
+    command: "python3 -B tools/research/test_mcp_duel.py; build-host-cargo.sh <worktree> test --release -q"
+    result: "18 tests OK (fake panel running duckdb on the bus_sinks.rs schema: 12000 ai.log rows over 3 pages, fallback paths, plan.duel body); build-host 217 passed, 0 failed, all targets"
     commit: d1aa57d97ca1f6db017099bb0eb1fb67bec21d58
     recorded_at: 2026-11-18T06:07:49Z
 started_at: 2026-11-18T06:07:46Z
