@@ -19,6 +19,7 @@
 #include "../order_base.h"
 #include "../strings_func.h"
 #include "../vehicle_base.h"
+#include "../train.h"
 #include "../table/strings.h"
 
 #include "../safeguards.h"
@@ -90,6 +91,12 @@ json Vehicles()
 			 * (Vehicle::HandleBreakdown's breakdown_ctr 1), not the countdown before it. */
 			{"lost", v->vehicle_flags.Test(VehicleFlag::PathfinderLost)},
 			{"broken_down", v->breakdown_ctr == 1},
+			/* Reservation waiting is distinct from PathfinderLost; loading is legitimate stillness.
+			 * Expose facts, not a diagnosis: a Stuck flag can be a temporary signal wait. */
+			{"loading", v->current_order.IsType(OT_LOADING)},
+			{"stuck", v->type == VehicleType::Train && Train::From(v)->flags.Test(VehicleRailFlag::Stuck)},
+			{"direction", to_underlying(v->direction)},
+			{"order_group", v->FirstShared()->index.base()},
 			{"cargo_capacity", v->cargo_cap}, {"cargo_count", v->cargo.StoredCount()},
 			{"parts", parts}, {"consist_capacity", consist_capacity}, {"consist_count", consist_count},
 			{"profit_this_year", static_cast<int64_t>(v->GetDisplayProfitThisYear())},
