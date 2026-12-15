@@ -216,7 +216,7 @@ mod tests {
         std::env::set_var("MAJORDOMUS_SESSION", "s");
         assert!(!configured());
         assert!(mirror("plan.directive", 1, &directive("applied"), "p").is_none(), "nothing is written when off");
-        std::env::set_var("MAJORDOMUS_URL", "http://10.1.2.3:9");
+        std::env::set_var("MAJORDOMUS_URL", "http://198.51.100.13:9");
         assert!(configured());
         assert!(mirror("plan.portfolio", 2, &json!({}), "p").is_none(), "a kind not mirrored starts nothing");
         // the thread's own line: the shared buffer is drained by every panel test that publishes a plan

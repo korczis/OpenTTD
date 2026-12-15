@@ -33,7 +33,7 @@ completed_event: sha256:22626b6945cae6657dfca963674bd89087746849055ccbdb3857a7c0
 evidence:
   - covers: "validation_run"
     type: test
-    command: "lundra-cargo.sh <worktree> test --release --bin mcp-hub (cargo test --release --bin mcp-hub on lundra, Linux; this Mac was over its build limits, owner's answer in knowledge a-rust-build-goes-to-lundra-when-this-mac-is-over-its-limits)"
+    command: "build-host-cargo.sh <worktree> test --release --bin mcp-hub (cargo test --release --bin mcp-hub on build-host, Linux; this Mac was over its build limits, owner's answer in knowledge a-rust-build-goes-to-build-host-when-this-mac-is-over-its-limits)"
     result: "39 passed, 0 failed, incl. a_raised_event_goes_out_on_zeromq_and_into_the_hubs_store_and_a_relayed_one_into_neither (SUB client gets audit.duplicate_station in prismatic-bus/v1 naming the instance; the hub's store has it within 1 s; a relayed game.month reaches neither); full cargo test --release green"
     commit: a59269e386bafdca4c7ce1aaa65a9a2f14f5c325
     recorded_at: 2026-11-18T05:45:41Z

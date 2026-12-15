@@ -1691,7 +1691,7 @@ def replay_substitutions(text: str) -> list[str]:
 def replay_copy(src: Path, dst: Path) -> bool:
     """Copy a save for a replay, an lzma one (tag OTTX, OpenTTD's default) unpacked to an
     uncompressed one (tag OTTN, the same 4-byte savegame version, then the chunks): a binary built
-    without liblzma (lundra's) loads only that, and the chunks are byte for byte the same. True
+    without liblzma (build-host's) loads only that, and the chunks are byte for byte the same. True
     when it unpacked."""
     data = src.read_bytes()
     if data[:4] != b"OTTX":

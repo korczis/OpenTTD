@@ -72,7 +72,7 @@ conditions:
   - mcp-on-branch
 - criterion: mcp-mutation-is-approved-and-commanded
   state: satisfied
-  because: "the approval state machine is covered by openttd_test '[prismatic_mcp]', last recorded passing on lundra for I0110 (1177 assertions in 43 test cases, PR #221); not re-run on 2dbd575447d"
+  because: "the approval state machine is covered by openttd_test '[prismatic_mcp]', last recorded passing on build-host for I0110 (1177 assertions in 43 test cases, PR #221); not re-run on 2dbd575447d"
   observations:
   - mcp-on-branch
 - criterion: mcp-is-on-master

@@ -913,7 +913,7 @@ mod tests {
         assert!(ok("http://localhost/x"));
         assert!(ok("http://[::1]:80/"));
         assert!(!ok("https://127.0.0.1/"));
-        assert!(!ok("http://192.168.100.10:8765/"));
+        assert!(!ok("http://192.0.2.21:8765/"));
         assert!(!ok("http://127.0.0.1.evil.example/"));
         assert!(!ok("http://localhost.evil.example:80/"));
         assert!(!ok("http://user@evil.example/"));

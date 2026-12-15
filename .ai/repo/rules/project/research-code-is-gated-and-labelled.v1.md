@@ -63,7 +63,7 @@ keeps it so.
   `table/strings.h`, appended last so no upstream StringID moves. Only guarded code names them,
   so the binary references neither. A RelWithDebInfo binary built by GCC still carries both
   names, in debug info that names every constant of `table/strings.h` whether it is used or not
-  (4811 `STR_` names on lundra, 2026-11-22), so the strings step leaves out a string that is only
+  (4811 `STR_` names on build-host, 2026-11-22), so the strings step leaves out a string that is only
   a StringID's name; the source step is what proves the two are never referenced.
 - `add_subdirectory(prismatic_mcp)` in `src/CMakeLists.txt` and `test_prismatic_mcp.cpp`,
   `test_network_research_compat.cpp` in `src/tests/CMakeLists.txt`. The first adds no file to a

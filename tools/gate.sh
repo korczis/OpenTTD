@@ -199,7 +199,7 @@ baseset_available() {
 # set -e inside it, so every ctest status is taken explicitly here.
 # The regression cases load LZMA-compressed savegames (regression/*/test.sav start with "OTTX"), so
 # a build configured without liblzma (link_package LIBLZMA is only ENCOURAGED) runs them to empty
-# output and reports four bogus diffs; such a build leaves them out as NOT RUN instead (lundra,
+# output and reports four bogus diffs; such a build leaves them out as NOT RUN instead (build-host,
 # 2026-11-22, a Linux host without liblzma-dev).
 lzma_built_in() {
   local cache="$1/CMakeCache.txt"
@@ -560,7 +560,7 @@ research_code_is_guarded() {
 # paths of this checkout and of the build directory and the version string, which carry the branch
 # name (a worktree or branch may be called research/...), and a string that is only a StringID's
 # name (^STR_...$): GCC's debug info names every constant of the generated table/strings.h, used
-# or not (seen on lundra, 2026-11-22), and strgen cannot leave a string of english.txt out of a
+# or not (seen on build-host, 2026-11-22), and strgen cannot leave a string of english.txt out of a
 # build. That a STR_PRISMATIC_* is referenced only under a guard is research_code_is_guarded's job.
 default_build_free_of_research() {
   local dir="$1" bin="$1/openttd" cache="$1/CMakeCache.txt" hits rev

@@ -6171,13 +6171,13 @@ mod tests {
         let since = g.bus.seq();
         let body = r#"{"on": false}"#;
         let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        write!(c, "POST /api/auto-approve HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Panel-Peer: 10.9.9.9\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        write!(c, "POST /api/auto-approve HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Panel-Peer: 198.51.100.12\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
         let mut raw = String::new();
         let _ = c.read_to_string(&mut raw);
         assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
         let ev = governance_since(&g, since);
         assert_eq!(ev.len(), 1, "{ev:?}");
-        assert_eq!(ev[0]["peer"], json!("127.0.0.1"), "the claimed 10.9.9.9 is dropped");
+        assert_eq!(ev[0]["peer"], json!("127.0.0.1"), "the claimed 198.51.100.12 is dropped");
     }
 
     /// A 0600 file holding `text`, in a fresh directory of this test.
