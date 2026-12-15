@@ -85,7 +85,7 @@ Measured 2026-11-23 on master `eb0d839ce0`, binary `20261122-master-gfdc13851cf`
   only, there AdmiralAI); `widening_gap` for LuDiAI in five lineups and AdmiralAI in one, never for
   AAAHogEx; `mode_never_pays` for AAAHogEx's road vehicles in lineup 5. Lineup 0 on the rival
   seeds 31337 and 1383023900: no gated regime.
-- **Headless, master at 42cae0fc33** (2026-11-25, lundra, binary 20261122-master-g2a6a616221,
+- **Headless, master at 42cae0fc33** (2026-11-25, build-host, binary 20261122-master-g2a6a616221,
   seven lineups, two runs): `widening_gap` for `PrismaticAI planned` in both runs (ln(value /
   AAAHogEx) -0.06 a year against the other rivals' median +0.10) and for `PrismaticAI` in one.
   Gated, it would fail every later change, so `regimes.json` gates only `no_expansion` until the

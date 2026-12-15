@@ -213,6 +213,6 @@ gate that fails all three live traces. Two caveats come with it:
 
 1. Run the fitness lineup on 5 seeds (930967890, the gate's seed, plus 15805, 2927, 31337 and
    4242). These test the falsifier "our best seed passes" and the gate where the leader changes.
-   The package is staged on lundra, waiting for a build slot here.
+   The package is staged on build-host, waiting for a build slot here.
 2. Fix both thresholds from those runs together with the live table above, then implement
    `reinvesting()` beside `hoarding()`, with tests over the recorded windows.

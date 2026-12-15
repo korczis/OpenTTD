@@ -49,6 +49,6 @@ evidence:
   - covers: "validation_run"
     type: test
     command: "cargo test --release --offline --no-default-features --manifest-path tools/research/mcp-rhai/Cargo.toml --bin mcp-plan --bin mcp-intent --bin battlebrain"
-    result: "on lundra at 4cdc3195 (merged with master): mcp-plan 84 passed, mcp-intent 66 passed, battlebrain 63 passed, 0 failed; end to end with AlgoGlyph 1b8e009 on capture coplay-8800-1963-02-22 the plan equals master's"
+    result: "on build-host at 4cdc3195 (merged with master): mcp-plan 84 passed, mcp-intent 66 passed, battlebrain 63 passed, 0 failed; end to end with AlgoGlyph 1b8e009 on capture coplay-8800-1963-02-22 the plan equals master's"
     commit: 4cdc3195f44af06e0ff99ef1c62fa67a9fa50848
     recorded_at: 2026-11-22T17:38:18Z

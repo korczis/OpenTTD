@@ -19,7 +19,7 @@
 using namespace PrismaticMCP::ai_status;
 using json = nlohmann::json;
 
-/* A line PrismaticAI logged in an arena match (ttd-battle on lundra), and one in the format main.nut logs now. */
+/* A line PrismaticAI logged in an arena match (ttd-battle on build-host), and one in the format main.nut logs now. */
 static const std::string ARENA_LINE = "PrismaticAI heartbeat: date=712939 money=14509 vehicles=3 routes=3/4 aggressiveness=50 max_routes=4 cash_reserve=20000 intercity=1";
 static const std::string MASTER_LINE = "PrismaticAI heartbeat: date=740123 money=-25000 vehicles=12 routes=5/8 own_cap=8 air_cap=10 aggressiveness=50 max_routes=8 cash_reserve=20000 intercity=1 self_steward=1 own_lines=8 autopilot=growth-on-plan rich=1";
 

@@ -68,7 +68,7 @@ The table is the 2026-07-24 capture of the first vertical, which had no tools ye
 `tools/call` runs the catalogue of `08-tool-catalog.md`, and the status line no longer prints a
 fixed `read_only=true`. It prints what the build and the process can do, derived from the tool
 registry and the input arming (`07-resource-catalog.md`, "What `openttd://mcp/status` says the
-server can do"). A run on 2026-11-22 (lundra, dedicated research build, revision
+server can do"). A run on 2026-11-22 (build-host, dedicated research build, revision
 `20261122--m9aaa7beed8`, `prismatic_mcp start 28741`) printed:
 
 ```

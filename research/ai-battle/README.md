@@ -737,7 +737,7 @@ plays the arms through the ordinary `ablate` path: same seed, same field, Prisma
 `--variant` and `--seed` replace the arms and the seed. It warns when the arena's tars are not
 the live versions.
 
-`ablate --live-like` on lundra, 2026-11-24, gave the following on seed 15805 at 1956-01, after six
+`ablate --live-like` on build-host, 2026-11-24, gave the following on seed 15805 at 1956-01, after six
 years. All eight companies played. Each arm is one match on one seed, so this is no comparison
 between the arms.
 
@@ -762,7 +762,7 @@ schedules itself. The result is one report a month, with every company's money, 
 train, road, air and ship counts.
 
 An lzma save is unpacked to an uncompressed one (tag `OTTX` to `OTTN`, the same chunks), because a
-binary built without liblzma, such as lundra's, cannot load it. A replay is invalid, and fails, in
+binary built without liblzma, such as build-host's, cannot load it. A replay is invalid, and fails, in
 two cases:
 
 - an AI the save names is not available, so the game loads a random one in its place;
@@ -781,11 +781,11 @@ The gate does not run `replay`: the save exists only on the owner's machine.
 
 <!-- open-finding kind=failed -->
 `-G 15805` with the live-like match settings does not regenerate live game 15805's map: none of
-its towns appears in the headless log (2026-11-24, lundra, `20261122-master-g2a6a616221`). The
+its towns appears in the headless log (2026-11-24, build-host, `20261122-master-g2a6a616221`). The
 planned arm is a fixed slot set, not the live plan, and the start of 15805 cannot be replayed from
 its seed. Only its saves can be replayed.
 
-Measured on lundra, 2026-11-24. The binary was `20261122-master-g2a6a616221` (dedicated, without
+Measured on build-host, 2026-11-24. The binary was `20261122-master-g2a6a616221` (dedicated, without
 liblzma). The rivals were exactly the live versions. Each run took about 380 s.
 
 | PrismaticAI | Trains (end of 1953, 1954, 1955, 1956-10) | Value at 1956-10 | Leader (AAAHogEx) | Ratio | Verdict |

@@ -47,7 +47,7 @@ neither is a capability of its own. `prismatic_mcp status` in the console prints
 (`read_only=… capabilities=… input_armed=…`, the present fields comma-separated or `none`),
 running or stopped.
 
-A real run (2026-11-22, lundra, a dedicated server built with `OPTION_RESEARCH_INSTRUMENTATION=ON`
+A real run (2026-11-22, build-host, a dedicated server built with `OPTION_RESEARCH_INSTRUMENTATION=ON`
 `OPTION_PRISMATIC_MCP_SERVER=ON` `OPTION_DEDICATED=ON`, revision `20261122--m9aaa7beed8` with this
 change, a new game, `prismatic_mcp start 28741`). `resources/read openttd://mcp/status` answered:
 
