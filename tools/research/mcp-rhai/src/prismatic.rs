@@ -245,10 +245,10 @@ mod tests {
     #[test]
     fn only_loopback_addresses_are_accepted() {
         for ok in ["http://127.0.0.1:4004", "http://localhost", "http://[::1]:1/x"] { assert!(is_loopback(ok), "{ok}"); }
-        for bad in ["https://127.0.0.1", "http://10.0.0.1", "http://localhost:1@evil.com", "http://example.com/127.0.0.1", "ftp://localhost"] {
+        for bad in ["https://127.0.0.1", "http://198.51.100.14", "http://localhost:1@evil.com", "http://example.com/127.0.0.1", "ftp://localhost"] {
             assert!(!is_loopback(bad), "{bad}");
         }
-        assert!(matches!(Client::new("http://192.168.1.2:4004", None, None, Duration::from_secs(1)), Err(Error::Config(_))));
+        assert!(matches!(Client::new("http://192.0.2.22:4004", None, None, Duration::from_secs(1)), Err(Error::Config(_))));
         assert_eq!(Client::new("http://127.0.0.1:4004/", None, None, Duration::from_secs(1)).unwrap().base, "http://127.0.0.1:4004");
     }
 

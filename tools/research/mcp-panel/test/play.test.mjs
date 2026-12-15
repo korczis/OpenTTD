@@ -11,7 +11,7 @@ test('the game server socket goes to the panel bridge, anything else to upstream
   const upstream = (h, p, proto) => `upstream:${h}:${p}:${proto}`;
   assert.equal(bridgeUrl('content.openttd.org', 3978, 'tcp', 3979, 'x', false, upstream), 'upstream:content.openttd.org:3978:tcp');
   assert.equal(bridgeUrl('127.0.0.1', 3979, 'udp', 3979, 'x', false), null, 'only TCP goes to the bridge');
-  assert.equal(bridgeUrl('10.0.0.5', 3979, 'tcp', 3979, 'x', false), null, 'another host never reaches the bridge');
+  assert.equal(bridgeUrl('198.51.100.15', 3979, 'tcp', 3979, 'x', false), null, 'another host never reaches the bridge');
 });
 
 test('the client joins the game server as a spectator', () => {

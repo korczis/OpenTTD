@@ -24,7 +24,7 @@ relations:
 
 On 2026-11-18 this Mac had 31 GiB free (the machine's limit for heavy work is 35) and a load average of
 about 57 on 18 cores, while I0084 needed a compile and tests of `tools/research/mcp-rhai`. The tailnet
-host lundra (`korczis@100.65.22.118`, Linux x86_64, 8 cores, glibc 2.39, rustc 1.98.1) was idle but had
+host lundra (Linux x86_64, 8 cores, glibc 2.39, rustc 1.98.1) was idle but had
 no libduckdb, which the `store` feature links (`build.rs` reads `DUCKDB_LIB_DIR`).
 
 The owner was asked (AskUserQuestion, session ff4a0d12-f79a-47bb-932b-ffd3aa94e38a, 2026-11-18T05:1xZ):

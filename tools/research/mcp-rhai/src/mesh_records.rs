@@ -392,7 +392,7 @@ mod tests {
 
     #[test]
     fn only_loopback_and_a_configured_address_are_used() {
-        assert!(matches!(Client::new("http://10.0.0.2:9000", None, Duration::from_secs(1)), Err(Error::Config(_))));
+        assert!(matches!(Client::new("http://198.51.100.11:9000", None, Duration::from_secs(1)), Err(Error::Config(_))));
         let closed = { let l = TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap() };
         let gone = Client::new(&format!("http://{closed}/"), None, Duration::from_millis(300)).unwrap();
         assert!(matches!(gone.records(&Value::Null), Err(Error::Unreachable(_))));
