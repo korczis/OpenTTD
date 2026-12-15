@@ -27,7 +27,7 @@ flowchart LR
 | 11-19 11:58 | a59ac07 re-derives the regions from what master tracks. CI is green. | Surfaces run 44511709093 |
 | 11-20 10:05 | The owner answers "Stop ttd-battle, compile". 32 matches are killed. By 11:54 the run is back at 32. | 11eb50bb40, research/prismatic-mcp/owner-answers-event-bus.md |
 | 11-20 to 11-22 | 51 more AI-battle commits land, 31 of them records. Nine new editions are prepared. | git log --grep AIBattle |
-| 11-21 23:35 | The orchestrator, on another Mac (192.168.100.110), starts again. | PID 14474, up 6 h 37 min at 11-22 06:00 |
+| 11-21 23:35 | The orchestrator, on another Mac on the LAN (address not published), starts again. | PID 14474, up 6 h 37 min at 11-22 06:00 |
 | 11-22 05:50 | This Mac and lundra are paused: the battle binary is no longer executable, so the probe reports `no-binary`. 7 matches on lundra are stopped. | ~/ttd-battle/PAUSED.txt on each host |
 | 11-22 05:58 | The owner runs a stop script. `battle.py run` gets SIGTERM, and 27 matches on its own host stop. | the script's output |
 | 11-22 10:30 | On the owner's word, this Mac and then lundra (10:32) are back in the tournament: the battle binary is executable again and `PAUSED.txt` is removed. | ctime of `~/ttd-battle/openttd-src/build/openttd` on each host |

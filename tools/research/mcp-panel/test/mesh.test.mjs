@@ -29,7 +29,7 @@ const answer = {
   nodes: { count: 2, nodes: [
     { node_id: 'z', display_name: 'zz', runtime: '2', trust: { state: 'observed' }, presence: 'present', last_seen: '2026-11-22T04:00:00Z' },
     { node_id: 'a', display_name: 'aa', runtime: '1', trust: { state: 'trusted', detail: 'allowlist' }, presence: 'present',
-      endpoints: ['10.0.0.1:8791'], sources: [{ source: 'udp_multicast' }], version: '1.0.2', last_seen: '2026-11-22T04:00:00Z' },
+      endpoints: ['198.51.100.14:8791'], sources: [{ source: 'udp_multicast' }], version: '1.0.2', last_seen: '2026-11-22T04:00:00Z' },
   ] },
 };
 
@@ -80,7 +80,7 @@ test('nodes are sorted by name and show trust, presence and endpoints', () => {
   const html = nodesHtml(answer.nodes, Date.parse('2026-11-22T04:00:10Z'));
   assert.ok(html.indexOf('aa') < html.indexOf('zz'));
   assert.match(html, /allowlist/);
-  assert.match(html, /10\.0\.0\.1:8791/);
+  assert.match(html, /198\.51\.100\.14:8791/);
   assert.match(html, /udp_multicast/);
   assert.match(html, /10 s/);
 });
