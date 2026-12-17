@@ -396,7 +396,15 @@ globalThis.document && liveImage($('live-img'), $('live-msg'));
   const form = $('content-form'); if (!form) return;
   const rows = $('content-rows'), dl = $('content-download'), msg = $('content-msg');
   const ticked = () => [...rows.querySelectorAll('input[type=checkbox]:checked')].map((b) => Number(b.value));
-  const sync = () => { dl.disabled = ticked().length === 0; };
+  // Download waits for a tick. When the answer has no row to tick (nothing found, or every item
+  // installed already) the message says so, and data-unavailable names that reason (the crawl
+  // reports the disabled button with it, tools/research/mcp-ui-crawl-check).
+  const sync = () => {
+    dl.disabled = ticked().length === 0;
+    const free = rows.querySelectorAll('input[type=checkbox]:not(:disabled)').length;
+    if (free) delete dl.dataset.unavailable;
+    else dl.dataset.unavailable = rows.children.length ? 'every item found is installed already: nothing to download' : 'nothing found: nothing to download';
+  };
   form.onsubmit = async (ev) => {
     ev.preventDefault();
     msg.textContent = 'Asking the content server through the game...';
@@ -405,7 +413,7 @@ globalThis.document && liveImage($('live-img'), $('live-msg'));
     rows.innerHTML = contentRowsHtml(r.items);
     rows.querySelectorAll('input[type=checkbox]').forEach((b) => { b.onchange = sync; });
     sync();
-    msg.textContent = `${r.count} item(s) for "${r.query}".`;
+    msg.textContent = `${r.count} item(s) for "${r.query}".${dl.dataset.unavailable ? ` ${dl.dataset.unavailable[0].toUpperCase()}${dl.dataset.unavailable.slice(1)}.` : ''}`;
   };
   dl.onclick = async () => {
     const ids = ticked(); if (!ids.length) return;

@@ -215,6 +215,9 @@ export function editorMarkup(settings, key, opts = {}) {
 
 let bots = null;
 let choices = { town: [], industry: [], cargo: [] };
+/** Whether GET /api/bots/choices has answered (or failed): until then a town or industry setting
+ *  would show as a bare number and turn into a list a moment later, discarding what was typed. */
+let choicesKnown = false;
 let formSig = '';
 /** Asks of running bots: company -> { name -> { from, to, state, approval, reason } }. */
 const asked = new Map();
@@ -298,17 +301,25 @@ async function loadBots() {
     $('bot-ai').innerHTML = names.map((n) => `<option>${h(n)}</option>`).join('');
     if (names.includes(keep)) $('bot-ai').value = keep;
   }
+  if (!choicesKnown) return; // loadChoices draws the editors once the world's lists are known
   if (!editing) renderForm();
   if (!editing && !isDirty()) renderRunning();
 }
 
 async function loadChoices() {
-  const c = await api('/api/bots/choices');
-  if (c && !c.error) { choices = c; if (bots) { renderForm(); if (!isDirty()) renderRunning(); } }
+  let c = null;
+  try { c = await api('/api/bots/choices'); } finally {
+    const first = !choicesKnown;
+    choicesKnown = true;
+    if (c && !c.error) choices = c;
+    if (bots && (first || (c && !c.error))) { renderForm(); if (!isDirty()) renderRunning(); }
+  }
 }
 
 export function mount() {
   if (!$('bot')) return;
+  choicesKnown = false; // a page of its own: nothing known of the world yet
+  choices = { town: [], industry: [], cargo: [] };
   $('bot-ai').onchange = () => renderForm();
   $('bot-start').onclick = async () => {
     const settings = valuesOf($('bot-new-form'));

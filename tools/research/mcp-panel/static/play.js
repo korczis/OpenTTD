@@ -38,9 +38,10 @@
     $('play-state').textContent = text;
     $('play-dot').className = `inline-block w-2 h-2 rounded-full ${DOT[tone] || DOT.idle}`;
   };
-  // The game's own controls act on the game: while the overlay stands in for it, they are disabled
-  // (a button under an overlay can be seen and not pressed).
-  const gameControls = (on) => { for (const id of ['play-focus', 'play-fullscreen']) $(id).disabled = !on; };
+  // The game's own controls (Keyboard, Fullscreen) act on the game: while the overlay stands in for
+  // it (loading, not built, ended, crashed) they are not offered at all, rather than shown disabled
+  // with nothing a person can do to enable them; the overlay says what is missing.
+  const gameControls = (on) => { $('play-controls').classList.toggle('hidden', !on); };
   const overlay = ({ title, message, command, spinner = false, progress = null }) => {
     $('play-overlay').classList.remove('hidden');
     gameControls(false);

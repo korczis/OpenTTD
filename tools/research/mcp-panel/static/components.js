@@ -30,7 +30,7 @@ export const CLS = {
 
 /** The shell's page kit (static/shell.js KIT, published as PanelKit): the element of an id, HTML
  *  escaping, the one API client (a failed answer is shown, never swallowed) and its toasts. */
-export const { $, esc, api, notify, image, liveImage } = globalThis.PanelKit;
+export const { $, esc, api, notify, image, liveImage, beacon } = globalThis.PanelKit;
 /** Numbers as the panel writes them: 1,234,567 and 1.2M. */
 export const whole = new Intl.NumberFormat('en');
 export const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });

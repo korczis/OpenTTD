@@ -224,3 +224,17 @@ test('a game binary without set_setting or ai.list says so, and a game without b
   assert.match(env3.byId('bot-running').innerHTML, /No bot is running\. Start one below\./);
   assert.equal(env3.byId('bot-new').open, true, 'with nothing running the new-bot form is open');
 });
+
+test('the editors wait for the world lists, and are drawn without them when GET /api/bots/choices fails', async () => {
+  // Before the lists answer, a town setting would show as a number box and then turn into a list,
+  // discarding what was typed into it (the generic crawl found the box offered, then gone).
+  const failing = (url, init) => (url === '/api/bots/choices' ? respond({ error: 'no world yet' }, { status: 503 }) : routes(url, init));
+  const env4 = fakeDom({ url: 'http://127.0.0.1:8800/', routes: failing });
+  env4.document.body.innerHTML = bodyOf(INDEX);
+  answer = bots();
+  mount();
+  await env4.settle();
+  const form = env4.byId('bot-new-form');
+  assert.equal(control('air_a', form).dataset.kind, 'number', 'without the lists a town id is a number box');
+  assert.ok(env4.byId('bot-running').querySelector('[data-bot="1"]'), 'and the running bot is drawn too');
+});

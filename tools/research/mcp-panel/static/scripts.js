@@ -11,7 +11,7 @@
    Keys: Ctrl/Cmd+S saves, Ctrl/Cmd+Enter runs, Escape stops a run, Tab indents.
    The pure parts are exported for node --test (test/scripts.test.mjs). */
 
-import { UI, TONE, $, esc, api, badge } from './components.js';
+import { UI, TONE, $, esc, api, beacon, badge } from './components.js';
 
 /* ---- Rhai, token by token ------------------------------------------------------------------- */
 
@@ -143,13 +143,19 @@ export function sharedRows(entries, now = Date.now() / 1000) {
   }).join('') || '<tr><td colspan="5" class="px-4 py-3 text-gray-500 dark:text-gray-400">Nothing shared yet.</td></tr>';
 }
 
-/** Which debug buttons work in a session's status (src/rhai_debug.rs): idle or finished starts one;
-    paused steers it; running can only be stopped. */
+/** Which debug buttons work in a session's status (src/rhai_debug.rs): idle or finished starts one
+    (Debug runs to the first breakpoint, Step pauses at the first line, as a debugger's "step into"
+    does before a session); paused steers it; running can only be stopped. */
 export function debugControls(status) {
   const paused = status === 'paused';
   const live = paused || status === 'running';
-  return { start: !live, continue: paused, step: paused, over: paused, out: paused, stop: live };
+  return { start: !live, continue: paused, step: !(status === 'running'), over: paused, out: paused, stop: live };
 }
+
+/** The breakpoints that pause a new session at its first line: every line of the text. A breakpoint
+    fires only on a line a statement runs on (src/rhai_debug.rs), so the first one reached is the
+    first statement; the next command sends the editor's own breakpoints, which replace these. */
+export const entryBreakpoints = (text) => Array.from({ length: String(text).split('\n').length }, (_, n) => n + 1);
 
 /** A paused session's variables as table rows, escaped; a name declared twice shows its latest. */
 export function varRows(vars) {
@@ -456,21 +462,29 @@ async function boot() {
     clearTimeout(dbg.timer);
     if (dbg.status === 'running') dbg.timer = setTimeout(async () => renderDebug(await api(`/api/rhai/debug?id=${dbg.id}`)), 500);
   }
-  async function debugStart() {
+  async function debugStart({ entry = false } = {}) {
     if (!debugControls(dbg.status).start) return;
     // The session's own `status` (paused, running, finished) overrides api()'s HTTP status: read `id`.
-    const r = await api('/api/rhai/debug', { script: ed.value, breakpoints: ed.breakpoints?.() || [] });
+    const breakpoints = entry ? entryBreakpoints(ed.value) : ed.breakpoints?.() || [];
+    const r = await api('/api/rhai/debug', { script: ed.value, breakpoints });
     if (r.error || !r.id) { $('msg').textContent = `not debugged: ${r.error || 'no session'}`; return; }
     dbg.id = r.id;
     renderDebug(r);
   }
   async function debugCommand(command) {
-    if (!dbg.id || !debugControls(dbg.status)[command === 'step' ? 'step' : command]) return;
+    if (command === 'step' && dbg.status !== 'paused') return debugStart({ entry: true });
+    if (!dbg.id || !debugControls(dbg.status)[command]) return;
     const r = await api('/api/rhai/debug/command', { id: dbg.id, command, breakpoints: ed.breakpoints?.() || [] });
     renderDebug(r.error ? (r.session || null) : r);
     if (r.error) $('msg').textContent = r.error;
   }
-  $('dbg-start').addEventListener('click', debugStart);
+  // A session outlives the page that started it: the server keeps it paused, in one of its few
+  // slots (MAX_SESSIONS, src/rhai_debug.rs), until it is stopped. Leaving the page stops it; a
+  // reload used to leave it paused, and the ninth Debug was refused.
+  addEventListener('pagehide', () => {
+    if (dbg.id && debugControls(dbg.status).stop) beacon('/api/rhai/debug/command', { id: dbg.id, command: 'stop' });
+  });
+  $('dbg-start').addEventListener('click', () => debugStart());
   for (const c of ['continue', 'step', 'over', 'out', 'stop']) $(`dbg-${c}`).addEventListener('click', () => debugCommand(c));
   $('dbg-stack').addEventListener('click', (e) => { const l = Number(e.target.closest('[data-line]')?.dataset.line); if (l) ed.goto(l); });
   document.addEventListener('keydown', (e) => {
