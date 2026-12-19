@@ -485,8 +485,8 @@ enum class PlanRuling : uint8_t {
 
 /** The rules' verdict on a plan, and the rule that gives it (Deny, Allow and Partial name one). */
 struct PlanVerdict {
-	PlanRuling ruling = PlanRuling::None;
-	const Rule *rule = nullptr;
+	PlanRuling ruling = PlanRuling::None; ///< the rules' ruling on the whole plan
+	const Rule *rule = nullptr; ///< the rule that gives a Deny, Allow or Partial ruling; nullptr for None
 };
 
 /**
