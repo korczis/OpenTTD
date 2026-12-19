@@ -620,7 +620,7 @@ class PrismaticAI extends AIInfo {
 		/* Yield (fleet.nut RouteLoad, RoadPays; autopilot.nut AirRoutesPay): money goes where it earns. */
 		AddSetting({
 			name = "load_add_min",
-			description = "Yield: no vehicle is added to a road, air or water route (fleet growth, InvestSurplus) whose vehicles ran under this percent full over the last heartbeats, sampled while they run (fleet.nut RouteLoad; 0: off).",
+			description = "Yield: no vehicle is added to a road, air or water route (fleet growth, InvestSurplus) whose busiest leg ran under this percent full over the last heartbeats, sampled per leg while the vehicles run (fleet.nut RouteLoad; 0: off).",
 			min_value = 0, max_value = 100,
 			easy_value = 50, medium_value = 50, hard_value = 50, custom_value = 50, step_size = 5,
 			flags = CONFIG_INGAME,

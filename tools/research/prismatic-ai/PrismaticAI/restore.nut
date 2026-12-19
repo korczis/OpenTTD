@@ -78,6 +78,7 @@ function PrismaticAI::Save() {
 		air_bad_towns = AIR_BAD_TOWNS,
 		failed_pairs = FAILED_PAIRS,
 		modernize_set = MODERNIZE_SET,
+		route_load = PrismaticAI.SaveRouteLoad(), /* fleet.nut: the load_add_min gate's readings */
 	};
 }
 
@@ -180,6 +181,7 @@ function PrismaticAI::RestoreFromSave(data) {
 	PrismaticAI.RestoreFill(AIR_BAD_TOWNS, PrismaticAI.RestoreField(data, "air_bad_towns", {}));
 	PrismaticAI.RestoreFill(FAILED_PAIRS, PrismaticAI.RestoreField(data, "failed_pairs", {}));
 	PrismaticAI.RestoreFill(MODERNIZE_SET, PrismaticAI.RestoreField(data, "modernize_set", {}));
+	PrismaticAI.RestoreRouteLoad(PrismaticAI.RestoreField(data, "route_load", {}));
 }
 
 /* How many tiles of station `st`'s platforms of direction `dir` follow `tile` by the step `d`. */

@@ -125,53 +125,306 @@ function PrismaticAI::AirRouteHasDemand(v) {
  *   a year between them, a few hundred each, and the second air route waited until 1954-55 for
  *   money and loan headroom.
  *
- * RouteLoad measures how full a route's vehicles run: every heartbeat it samples the cargo
- * aboard each running vehicle against its capacity, as a decaying sum per route, so one empty
- * leg does not decide. RoadPays decides whether another bus route is worth building from what
- * the company's year-old road vehicles earned last year against their price.
+ * RouteLoad measures how full a route's vehicles run, leg by leg: every heartbeat it samples the
+ * cargo aboard each running vehicle into the directed leg it is on (LegKey: from the stop before
+ * its current order to that order's stop), as decaying sums per leg. Cargo does not change during
+ * a leg, so a sample is the load the vehicle left the previous stop with. A route reads as full as
+ * its busiest leg, once every leg of its orders is judged. RoadPays decides whether another bus
+ * route is worth building from what the company's year-old road vehicles earned last year against
+ * their price.
+ *
+ * Why per leg (review of PR #243, item 9; research/mechanisms/prismatic-ai.md "Route load per
+ * leg"): the sums were pooled over the whole route, so a one-way route (a freight ship loads full
+ * at its producer and sails back empty) read about half full however much cargo piled up, and
+ * load_add_min 50 held it. A route none of whose vehicles ran kept its last reading for ever, and
+ * the table was not saved, so a save and load changed what the gate decided.
  */
 
-/* Route key -> {load, cap, unit}: the decaying sums RouteLoad reads (SampleRouteLoads). */
+/* Route key (RouteKey) -> {leg (LegKey) -> [load, cap, seen, last]}: per directed leg the decaying
+ * sums of the cargo aboard and of the capacity sampled (FoldRouteLoads), the vehicle samples it had
+ * (at most ROUTE_LOAD_SEEN_MAX) and the date of the last one. Saved (restore.nut Save). */
 ROUTE_LOAD <- {};
-/* Each heartbeat the old sums count 7/8, so about the last 8 heartbeats weigh most. */
-const ROUTE_LOAD_KEEP = 7;
-/* A route's load is judged once its decaying capacity sum reaches this many halves of the
- * biggest capacity sampled on it in one heartbeat (about three heartbeats of it running). */
-const ROUTE_LOAD_MIN_LOADS = 6;
+/* Each heartbeat every sum loses this part of itself (x - x / 8), sampled or not: about the last 8
+ * heartbeats weigh most, and load and capacity shrink alike, so a leg's reading keeps its ratio. */
+const ROUTE_LOAD_DECAY = 8;
+/* A leg is judged once it had this many vehicle samples ... */
+const ROUTE_LOAD_MIN_SAMPLES = 4;
+/* ... the last at most this many days ago: a leg no vehicle ran on for half a year says nothing. */
+const ROUTE_LOAD_FRESH_DAYS = 180;
+/* A route with no vehicle left whose last sample is older than this is forgotten. */
+const ROUTE_LOAD_FORGET_DAYS = 360;
+/* The sample count stops here (it only has to reach ROUTE_LOAD_MIN_SAMPLES). */
+const ROUTE_LOAD_SEEN_MAX = 1000;
+/* At most this many routes are kept, and none whose key is longer than ROUTE_LOAD_KEY_MAX
+ * characters: Save hands the table to the game, which keeps strings of at most 255. */
+const ROUTE_LOAD_MAX_ROUTES = 500;
+const ROUTE_LOAD_KEY_MAX = 200;
 
-/* Samples the cargo aboard every running road vehicle, plane and ship of ours into ROUTE_LOAD.
- * Called once a heartbeat (ManageFleet). */
+/* The cargo vehicle `v` carries: its engine's when it has room for it, else (a vehicle refitted at
+ * purchase, ships.nut BuildVehicleWithRefit) the one it has the most room for; -1 for none. */
+function PrismaticAI::VehicleCargo(v) {
+	local c = AIEngine.GetCargoType(AIVehicle.GetEngineType(v));
+	if (AIVehicle.GetCapacity(v, c) > 0) return c;
+	return PrismaticAI.RestoreCargo(v); /* restore.nut */
+}
+
+/* The station ids of vehicle `v`'s go-to-station orders, in order. */
+function PrismaticAI::OrderStations(v) {
+	local st = [];
+	for (local i = 0; i < AIOrder.GetOrderCount(v); i++) {
+		if (!AIOrder.IsGotoStationOrder(v, i)) continue;
+		local s = AIStation.GetStationID(AIOrder.GetOrderDestination(v, i));
+		st.push(AIStation.IsValidStation(s) ? s : -1);
+	}
+	return st;
+}
+
+/* The directed leg into stop `i` of `st` (OrderStations): "<from>><to>", `from` the nearest stop
+ * before it, cyclically, at another station; null when there is none or a station is gone. */
+function PrismaticAI::LegInto(st, i) {
+	local n = st.len();
+	if (n < 2 || st[i] == -1) return null;
+	for (local j = 1; j < n; j++) {
+		local p = st[(i - j + n) % n];
+		if (p == st[i]) continue;
+		return p == -1 ? null : p + ">" + st[i];
+	}
+	return null;
+}
+
+/* The leg vehicle `v` runs on now (LegInto its current order; `st`: its OrderStations); null when
+ * its current order is not a stop of its order list (a depot it was sent to for service or sale). */
+function PrismaticAI::LegKey(v, st) {
+	if (!AIOrder.IsGotoStationOrder(v, AIOrder.ORDER_CURRENT)) return null;
+	local cur = AIOrder.ResolveOrderPosition(v, AIOrder.ORDER_CURRENT);
+	if (cur < 0) return null;
+	/* The current order's place among the station orders. */
+	local k = -1;
+	for (local i = 0; i <= cur && i < AIOrder.GetOrderCount(v); i++) if (AIOrder.IsGotoStationOrder(v, i)) k++;
+	return (k < 0 || k >= st.len()) ? null : PrismaticAI.LegInto(st, k);
+}
+
+/* The pure step of SampleRouteLoads (and of the self-test's made-up heartbeats): `old` (a
+ * ROUTE_LOAD table) one heartbeat later, with `samples` taken on `date` added. `samples`: route key
+ * -> {legs = {leg -> true} (every leg of the route's orders), seen = {leg -> [load, cap, n]}}. Every
+ * sum decays, sampled or not; a route not in `samples` (no vehicle left) whose last sample is older
+ * than ROUTE_LOAD_FORGET_DAYS is dropped. Returns a new table and leaves `old` as it is, so a save
+ * while the heartbeat is suspended halfway still sees the last whole table. */
+function PrismaticAI::FoldRouteLoads(old, samples, date) {
+	local next = {};
+	foreach (k, legs in old) {
+		local keep = {}, recent = false;
+		foreach (leg, e in legs) {
+			keep[leg] <- [e[0] - e[0] / ROUTE_LOAD_DECAY, e[1] - e[1] / ROUTE_LOAD_DECAY, e[2], e[3]];
+			if (e[2] > 0 && date - e[3] <= ROUTE_LOAD_FORGET_DAYS) recent = true;
+		}
+		if (recent || samples.rawin(k)) next[k] <- keep;
+	}
+	foreach (k, s in samples) {
+		if (k.len() > ROUTE_LOAD_KEY_MAX) continue;
+		if (!next.rawin(k)) {
+			if (next.len() >= ROUTE_LOAD_MAX_ROUTES) continue;
+			next[k] <- {};
+		}
+		local legs = next[k];
+		/* Only the legs its vehicles' orders have now: a leg of orders no vehicle has any more would
+		 * go stale and keep the route unjudged for good. */
+		local gone = [];
+		foreach (leg, _ in legs) if (!s.legs.rawin(leg) && !s.seen.rawin(leg)) gone.push(leg);
+		foreach (leg in gone) delete legs[leg];
+		foreach (leg, _ in s.legs) if (!legs.rawin(leg)) legs[leg] <- [0, 0, 0, 0];
+		foreach (leg, x in s.seen) {
+			if (!legs.rawin(leg)) legs[leg] <- [0, 0, 0, 0];
+			local e = legs[leg];
+			e[0] += x[0];
+			e[1] += x[1];
+			e[2] = min(ROUTE_LOAD_SEEN_MAX, e[2] + x[2]);
+			e[3] = date;
+		}
+	}
+	return next;
+}
+
+/* Samples the cargo aboard every running road vehicle, plane and ship of ours into the leg it is on
+ * and folds the heartbeat into ROUTE_LOAD. Once a heartbeat (ManageFleet). Breakdowns, loading and
+ * depot visits are samples missing, never empty loads. */
 function PrismaticAI::SampleRouteLoads() {
-	local seen = {};
+	if (!ROUTE_LOAD_TESTED) PrismaticAI.RouteLoadSelfTest();
+	local samples = {};
 	foreach (v, _ in AIVehicleList()) {
 		local type = AIVehicle.GetVehicleType(v);
 		if (type != AIVehicle.VT_ROAD && type != AIVehicle.VT_AIR && type != AIVehicle.VT_WATER) continue;
-		if (AIVehicle.GetState(v) != AIVehicle.VS_RUNNING) continue;
-		local cargo = AIEngine.GetCargoType(AIVehicle.GetEngineType(v));
-		local cap = AIVehicle.GetCapacity(v, cargo);
-		if (cap <= 0) continue;
 		local k = PrismaticAI.RouteKey(v);
 		if (k == "") continue;
-		if (!seen.rawin(k)) seen[k] <- [0, 0];
-		seen[k][0] += AIVehicle.GetCargoLoad(v, cargo);
-		seen[k][1] += cap;
+		if (!samples.rawin(k)) samples[k] <- {legs = {}, seen = {}};
+		/* The route's legs are those of all its vehicles' orders: two vehicles may call at the same
+		 * stations in another order (RouteKey is the set of stations). */
+		local st = PrismaticAI.OrderStations(v), legs = samples[k].legs;
+		for (local i = 0; i < st.len(); i++) {
+			local into = PrismaticAI.LegInto(st, i);
+			if (into != null) legs[into] <- true;
+		}
+		if (AIVehicle.GetState(v) != AIVehicle.VS_RUNNING || AIVehicle.IsInDepot(v)) continue;
+		local leg = PrismaticAI.LegKey(v, st);
+		if (leg == null) continue;
+		local cargo = PrismaticAI.VehicleCargo(v);
+		local cap = (cargo == -1) ? 0 : AIVehicle.GetCapacity(v, cargo);
+		if (cap <= 0) continue;
+		local seen = samples[k].seen;
+		if (!seen.rawin(leg)) seen[leg] <- [0, 0, 0];
+		seen[leg][0] += AIVehicle.GetCargoLoad(v, cargo);
+		seen[leg][1] += cap;
+		seen[leg][2]++;
 	}
-	foreach (k, s in seen) {
-		if (!ROUTE_LOAD.rawin(k)) ROUTE_LOAD[k] <- {load = 0, cap = 0, unit = 0};
-		local r = ROUTE_LOAD[k];
-		r.load = r.load * ROUTE_LOAD_KEEP / 8 + s[0];
-		r.cap = r.cap * ROUTE_LOAD_KEEP / 8 + s[1];
-		r.unit = max(r.unit, s[1]);
-	}
+	ROUTE_LOAD = PrismaticAI.FoldRouteLoads(ROUTE_LOAD, samples, AIDate.GetCurrentDate());
 }
 
-/* How full, in percent, route `k` (RouteKey) ran over the recent heartbeats; -1 while too little
- * was sampled to say. */
+/* How full, in percent, route `k` of `table` (a ROUTE_LOAD table) ran: its busiest leg's decayed
+ * load against its decayed capacity, once every leg is judged on `date` (ROUTE_LOAD_MIN_SAMPLES
+ * samples, the last within ROUTE_LOAD_FRESH_DAYS); -1 while any is not, so an empty return leg
+ * sampled often cannot decide while the loaded leg is still unknown. */
+function PrismaticAI::RouteLoadOn(table, k, date) {
+	if (!table.rawin(k)) return -1;
+	local best = -1;
+	foreach (leg, e in table[k]) {
+		if (e[2] < ROUTE_LOAD_MIN_SAMPLES || date - e[3] > ROUTE_LOAD_FRESH_DAYS || e[1] <= 0) return -1;
+		best = max(best, e[0] * 100 / e[1]);
+	}
+	return best;
+}
+
+/* What RouteLoad read before it went per leg: all of route `k`'s legs pooled (-1: nothing
+ * sampled). For the load report only, beside the judged reading. */
+function PrismaticAI::RoutePooledLoadOn(table, k) {
+	if (!table.rawin(k)) return -1;
+	local load = 0, cap = 0;
+	foreach (leg, e in table[k]) { load += e[0]; cap += e[1]; }
+	return cap > 0 ? load * 100 / cap : -1;
+}
+
+/* How full, in percent, route `k` (RouteKey) ran over the recent heartbeats (RouteLoadOn); -1
+ * while too little was sampled to say. */
 function PrismaticAI::RouteLoad(k) {
-	if (!ROUTE_LOAD.rawin(k)) return -1;
-	local r = ROUTE_LOAD[k];
-	if (r.cap <= 0 || 2 * r.cap < ROUTE_LOAD_MIN_LOADS * r.unit) return -1;
-	return r.load * 100 / r.cap;
+	return PrismaticAI.RouteLoadOn(ROUTE_LOAD, k, AIDate.GetCurrentDate());
+}
+
+/* A ROUTE_LOAD table's size and sums in one line: Save logs it, the load after it logs it again. */
+function PrismaticAI::RouteLoadDigest(table) {
+	local routes = 0, legs = 0, load = 0, cap = 0, seen = 0;
+	foreach (k, l in table) {
+		routes++;
+		foreach (leg, e in l) { legs++; load += e[0]; cap += e[1]; seen += e[2]; }
+	}
+	return routes + " route(s), " + legs + " leg(s), load " + load + ", capacity " + cap + ", samples " + seen;
+}
+
+/* ROUTE_LOAD for Save (restore.nut): the table itself, which holds only strings, integers, tables
+ * and arrays, so saving it costs no copy; its digest goes to the log. */
+function PrismaticAI::SaveRouteLoad() {
+	AILog.Info("PrismaticAI: saved route loads: " + PrismaticAI.RouteLoadDigest(ROUTE_LOAD));
+	return ROUTE_LOAD;
+}
+
+/* The well-formed part of a saved ROUTE_LOAD table `data`: route keys of at most
+ * ROUTE_LOAD_KEY_MAX characters (at most ROUTE_LOAD_MAX_ROUTES of them), legs of four
+ * non-negative integers; anything else is left out. */
+function PrismaticAI::RouteLoadFromSave(data) {
+	local t = {};
+	if (typeof data != "table") return t;
+	foreach (k, legs in data) {
+		if (typeof k != "string" || k.len() > ROUTE_LOAD_KEY_MAX || typeof legs != "table" || t.len() >= ROUTE_LOAD_MAX_ROUTES) continue;
+		local ok = {};
+		foreach (leg, e in legs) {
+			if (typeof leg != "string" || typeof e != "array" || e.len() != 4) continue;
+			local good = true;
+			foreach (x in e) if (typeof x != "integer" || x < 0) good = false;
+			if (good) ok[leg] <- [e[0], e[1], e[2], e[3]];
+		}
+		if (ok.len() > 0) t[k] <- ok;
+	}
+	return t;
+}
+
+/* ROUTE_LOAD from the save (restore.nut RestoreFromSave); a save without it restores none. */
+function PrismaticAI::RestoreRouteLoad(data) {
+	ROUTE_LOAD = PrismaticAI.RouteLoadFromSave(data);
+	AILog.Info("PrismaticAI: restored route loads: " + PrismaticAI.RouteLoadDigest(ROUTE_LOAD));
+}
+
+/* Whether RouteLoadSelfTest ran in this instance. */
+ROUTE_LOAD_TESTED <- false;
+
+/* Throws when `got` is not `want` (RouteLoadSelfTest). */
+function PrismaticAI::RouteLoadExpect(name, got, want) {
+	if (got != want) throw "PrismaticAI: route load self-test '" + name + "': got " + got + ", want " + want;
+}
+
+/* `heartbeats` heartbeats of the made-up route "1,2," from `table`, ten days apart from `date`,
+ * each sampling `out` = [load, cap] on leg 1>2 and `back` on leg 2>1 (null: no sample there). */
+function PrismaticAI::RouteLoadTrace(table, date, heartbeats, out, back) {
+	for (local h = 0; h < heartbeats; h++) {
+		local seen = {};
+		if (out != null) seen["1>2"] <- [out[0], out[1], 1];
+		if (back != null) seen["2>1"] <- [back[0], back[1], 1];
+		table = PrismaticAI.FoldRouteLoads(table, {["1,2,"] = {legs = {["1>2"] = true, ["2>1"] = true}, seen = seen}}, date + 10 * h);
+	}
+	return table;
+}
+
+/* The route load's pure parts on made-up heartbeats, once per instance, from the first heartbeat:
+ * a wrong answer throws, a Squirrel error that fails battle.py fitness (the gate) on every change.
+ * RESEARCH-ONLY test hook; reads and changes nothing of the game. */
+function PrismaticAI::RouteLoadSelfTest() {
+	ROUTE_LOAD_TESTED = true;
+	local d = 20000, k = "1,2,", n = 6;
+	/* One-way (a freight ship): full out, empty back. Pooled it read half full. */
+	local one = PrismaticAI.RouteLoadTrace({}, d, n, [100, 100], [0, 100]);
+	PrismaticAI.RouteLoadExpect("one-way", PrismaticAI.RouteLoadOn(one, k, d + 10 * n), 100);
+	PrismaticAI.RouteLoadExpect("one-way pooled", PrismaticAI.RoutePooledLoadOn(one, k), 50);
+	/* Two-way, uneven: the busier direction decides. */
+	local two = PrismaticAI.RouteLoadTrace({}, d, n, [60, 100], [20, 100]);
+	PrismaticAI.RouteLoadExpect("two-way", PrismaticAI.RouteLoadOn(two, k, d + 10 * n), 60);
+	/* An empty leg sampled often beside a loaded leg sampled once: not judged, not low. */
+	local thin = PrismaticAI.RouteLoadTrace(PrismaticAI.RouteLoadTrace({}, d, 1, [100, 100], [0, 100]), d + 10, n, null, [0, 100]);
+	PrismaticAI.RouteLoadExpect("under-sampled leg", PrismaticAI.RouteLoadOn(thin, k, d + 10 * n), -1);
+	/* A leg of the orders never sampled: not judged. */
+	local half = PrismaticAI.RouteLoadTrace({}, d, n, [100, 100], null);
+	PrismaticAI.RouteLoadExpect("unsampled leg", PrismaticAI.RouteLoadOn(half, k, d + 10 * n), -1);
+	/* Low both ways: the gate's case (load_add_min 50 refuses it). */
+	local low = PrismaticAI.RouteLoadTrace({}, d, n, [20, 100], [10, 100]);
+	PrismaticAI.RouteLoadExpect("low", PrismaticAI.RouteLoadOn(low, k, d + 10 * n), 20);
+	/* Heartbeats where the route's vehicles do not run (loading, broken down): sums decay, the ratio
+	 * stays, the reading holds while fresh. */
+	local idle = PrismaticAI.RouteLoadTrace(one, d + 10 * n, 3, null, null);
+	PrismaticAI.RouteLoadExpect("decay keeps the ratio", PrismaticAI.RouteLoadOn(idle, k, d + 10 * n + 30), 100);
+	/* Stale: no sample for more than ROUTE_LOAD_FRESH_DAYS reads -1; with no vehicle left the
+	 * route is dropped after ROUTE_LOAD_FORGET_DAYS. */
+	local last = d + 10 * (n - 1);
+	PrismaticAI.RouteLoadExpect("stale", PrismaticAI.RouteLoadOn(one, k, last + ROUTE_LOAD_FRESH_DAYS + 1), -1);
+	local kept = PrismaticAI.FoldRouteLoads(one, {}, last + ROUTE_LOAD_FORGET_DAYS);
+	PrismaticAI.RouteLoadExpect("kept while recent", kept.rawin(k), true);
+	PrismaticAI.RouteLoadExpect("forgotten", PrismaticAI.FoldRouteLoads(one, {}, last + ROUTE_LOAD_FORGET_DAYS + 1).rawin(k), false);
+	/* A leg of orders no vehicle has any more (1>3 of a sold vehicle's 1,2,3): dropped, so it cannot
+	 * keep the route unjudged once stale. */
+	local old_orders = PrismaticAI.FoldRouteLoads({["1,2,"] = {["3>1"] = [50, 100, 9, d - 400]}}, {}, d);
+	local moved = PrismaticAI.RouteLoadTrace(PrismaticAI.FoldRouteLoads(one, {}, d), d + 10 * n, n, [100, 100], [0, 100]);
+	moved[k]["3>1"] <- [50, 100, 9, d - 400];
+	moved = PrismaticAI.RouteLoadTrace(moved, d + 20 * n, 1, [100, 100], [0, 100]);
+	PrismaticAI.RouteLoadExpect("old orders' leg dropped", moved[k].rawin("3>1"), false);
+	PrismaticAI.RouteLoadExpect("judged without it", PrismaticAI.RouteLoadOn(moved, k, d + 20 * n), 100);
+	PrismaticAI.RouteLoadExpect("no vehicle, nothing recent: dropped", old_orders.rawin(k), false);
+	/* Save round trip: the same table back, malformed entries left out. */
+	PrismaticAI.RouteLoadExpect("round trip", PrismaticAI.RouteLoadDigest(PrismaticAI.RouteLoadFromSave(one)), PrismaticAI.RouteLoadDigest(one));
+	local bad = {["3,4,"] = {["3>4"] = [1, 2, 3], ["4>3"] = [1, -2, 3, 4], ["x"] = "y"}, ["5,6,"] = 7};
+	bad[k] <- one[k];
+	PrismaticAI.RouteLoadExpect("malformed", PrismaticAI.RouteLoadDigest(PrismaticAI.RouteLoadFromSave(bad)), PrismaticAI.RouteLoadDigest(one));
+	PrismaticAI.RouteLoadExpect("not a table", PrismaticAI.RouteLoadFromSave([1]).len(), 0);
+	/* Leg identity: A>B and C>B are different legs; a depot-free two-stop list gives both ways. */
+	PrismaticAI.RouteLoadExpect("leg into", PrismaticAI.LegInto([7, 8, 9], 1), "7>8");
+	PrismaticAI.RouteLoadExpect("leg wraps", PrismaticAI.LegInto([7, 8, 9], 0), "9>7");
+	PrismaticAI.RouteLoadExpect("leg skips same station", PrismaticAI.LegInto([7, 8, 8], 2), "7>8");
+	PrismaticAI.RouteLoadExpect("leg of a gone station", PrismaticAI.LegInto([7, -1], 1), null);
+	AILog.Info("PrismaticAI: route load self-test passed");
 }
 
 /* Whether route `k` takes one vehicle more by its load: it ran at least load_add_min percent full,
@@ -246,6 +499,33 @@ function PrismaticAI::RoadReport() {
 	AILog.Info("PrismaticAI: road report " + year + ": " + n + " vehicle(s) on " + routes.len() + " route(s), " + judged + " a year old earned " + profit +
 		" last year, " + (judged > 0 ? profit / judged : 0) + " a vehicle, " + (price > 0 ? profit * 100 / price : 0) + "% of their price; another route: " +
 		(PrismaticAI.RoadPays() ? "yes" : "no"));
+}
+
+/* The game year LoadReport last logged. */
+LOAD_REPORT_YEAR <- -1;
+
+/* Once a game year, every sampled route's load in the log: its kind, each leg's decayed load,
+ * samples and the age of its last one, the pooled reading RouteLoad gave before it went per leg,
+ * and the judged one the load_add_min gate reads (RouteLoad). RESEARCH-ONLY observability: it
+ * reads and logs, never acts, so one match shows both measures on the same vehicles. */
+function PrismaticAI::LoadReport() {
+	local year = AIDate.GetYear(AIDate.GetCurrentDate());
+	if (year == LOAD_REPORT_YEAR) return;
+	LOAD_REPORT_YEAR = year;
+	local date = AIDate.GetCurrentDate(), kinds = {};
+	foreach (v, _ in AIVehicleList()) {
+		local type = AIVehicle.GetVehicleType(v);
+		kinds[PrismaticAI.RouteKey(v)] <- (type == AIVehicle.VT_AIR) ? "air" : ((type == AIVehicle.VT_WATER) ? "water" : "road");
+	}
+	foreach (k, legs in ROUTE_LOAD) {
+		local s = "";
+		foreach (leg, e in legs) {
+			s += (s == "" ? "" : ", ") + leg + " " + (e[1] > 0 ? e[0] * 100 / e[1] : -1) + "% (" + e[2] + " samples, last " +
+				(e[2] > 0 ? (date - e[3]) + " days ago" : "never") + ")";
+		}
+		AILog.Info("PrismaticAI: load report " + year + ": route " + k + " " + (kinds.rawin(k) ? kinds[k] : "gone") + ", legs " + s +
+			"; pooled " + PrismaticAI.RoutePooledLoadOn(ROUTE_LOAD, k) + "%, judged " + PrismaticAI.RouteLoad(k) + "%");
+	}
 }
 
 /* Surplus to put to work (steward on): money above this many reserves, and above the setting
@@ -371,6 +651,7 @@ function PrismaticAI::AirReport() {
 function PrismaticAI::ManageFleet(reserve) {
 	PrismaticAI.AirReport();
 	PrismaticAI.RoadReport();
+	PrismaticAI.LoadReport();
 	PrismaticAI.SampleRouteLoads();
 	local routes = {};
 	local list = AIVehicleList();
@@ -420,8 +701,9 @@ function PrismaticAI::ManageFleet(reserve) {
 		/* Ships: ships_cap (ships.nut). */
 		local cap_limit = (type == AIVehicle.VT_AIR) ? (this.steward_on ? this.air_cap : 4) : ((type == AIVehicle.VT_WATER) ? this.ship_cap : 8);
 		if (r.count >= cap_limit) continue;
-		local cargo = AIEngine.GetCargoType(AIVehicle.GetEngineType(v));
-		local cap = AIVehicle.GetCapacity(v, cargo);
+		/* The vehicle's own cargo: a ship refitted at purchase has no room for its engine's. */
+		local cargo = PrismaticAI.VehicleCargo(v);
+		local cap = (cargo == -1) ? 0 : AIVehicle.GetCapacity(v, cargo);
 		if (cap <= 0) continue;
 		/* What waits for this route: at each stop, the cargo bound for the route's next stop
 		 * (GetCargoWaitingVia). Under cargodist much of a station's cargo waits for other next hops

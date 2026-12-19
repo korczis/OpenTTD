@@ -238,7 +238,7 @@ Every setting `info.nut` declares; [Steering from outside](#steering-from-outsid
 | [`ships_cap`](PrismaticAI/info.nut#L597) | 6 | 1 .. 20 | yes |  | Ships: most ships per water route, for the fleet's additions where cargo waits and InvestSurplus (fleet.nut), and for how many a new route is planned with (ships.nut). |
 | [`ships_max_tiles`](PrismaticAI/info.nut#L604) | 150 | 40 .. 500 / 10 | yes |  | Ships: the longest water route, in tiles between its two ends (the shortest is 20; ships.nut). |
 | [`air_planes`](PrismaticAI/info.nut#L611) | 1 | 1 .. 8 | yes | gene 1 .. 6 | Aircraft on the planner's air route. |
-| [`load_add_min`](PrismaticAI/info.nut#L621) | 50 | 0 .. 100 / 5 | yes |  | Yield: no vehicle is added to a road, air or water route (fleet growth, InvestSurplus) whose vehicles ran under this percent full over the last heartbeats, sampled while they run (fleet.nut RouteLoad; 0: off). |
+| [`load_add_min`](PrismaticAI/info.nut#L621) | 50 | 0 .. 100 / 5 | yes |  | Yield: no vehicle is added to a road, air or water route (fleet growth, InvestSurplus) whose busiest leg ran under this percent full over the last heartbeats, sampled per leg while the vehicles run (fleet.nut RouteLoad; 0: off). |
 | [`road_yield`](PrismaticAI/info.nut#L628) | 20 | 0 .. 200 / 5 | yes |  | Yield: a new bus route is built only while our road vehicles a year old earned, last year, at least this percent of their price between them; before any is a year old, only while fewer than road_probes road routes run (fleet.nut RoadPays; 0: off). |
 | [`road_probes`](PrismaticAI/info.nut#L635) | 2 | 0 .. 30 | yes |  | Yield: how many bus routes run before any road vehicle is a year old and road_yield can judge them (fleet.nut RoadPays). |
 | [`air_yield_routes`](PrismaticAI/info.nut#L642) | 8 | 0 .. 30 | yes |  | Yield: autopilot air routes beyond air_routes_max, one at a time, each once every air route we fly has planes a year old that earned last year at least their price / invest_ppv_div a plane (autopilot.nut AirRoutesPay; 0: off). |
@@ -306,7 +306,11 @@ The changes, each an AI setting in the info.nut "Yield" block:
 
 - `load_add_min` (default 50): fleet growth and `InvestSurplus` add no vehicle to a route whose
   vehicles ran under that percent full. `RouteLoad` samples the cargo aboard every running road
-  vehicle, plane and ship each heartbeat, as a decaying sum per route.
+  vehicle, plane and ship each heartbeat into the directed leg it is on, as decaying sums per leg;
+  a route reads as full as its busiest leg once every leg of its orders is judged (4 samples, the
+  last within 180 days), so a one-way route no longer reads half full. The readings are saved
+  (`restore.nut`) and a yearly `load report` logs every leg beside the old pooled reading
+  (research/mechanisms/prismatic-ai.md, "Route load per leg").
 - `road_yield` (default 20) and `road_probes` (default 2): a new bus route only while our
   year-old road vehicles earned at least 20% of their price last year between them; before any
   is a year old, at most two bus routes (`RoadPays`, checked in the heartbeat's one road-route
