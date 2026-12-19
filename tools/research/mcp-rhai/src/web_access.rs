@@ -285,15 +285,15 @@ mod tests {
     fn beyond_loopback_the_token_is_needed_and_dns_rebinding_is_refused() {
         let mut p = Policy::default();
         p.flag("--token", "s3cret").unwrap();
-        let lan = [("Host", "192.168.1.5:8800"), ("Origin", "http://192.168.1.5:8800")];
-        assert_eq!(seen(&p, "POST", "192.168.1.9", &lan, None).clone_code(), Some(401));
-        assert!(pass(&seen(&p, "POST", "192.168.1.9", &[lan[0], lan[1], ("Authorization", "Bearer s3cret")], None)));
-        assert!(pass(&seen(&p, "POST", "192.168.1.9", &[lan[0], lan[1], ("Cookie", "a=b; mcp_token=s3cret")], None)));
-        match seen(&p, "GET", "192.168.1.9", &[lan[0]], Some("s3cret")) {
+        let lan = [("Host", "192.0.2.23:8800"), ("Origin", "http://192.0.2.23:8800")];
+        assert_eq!(seen(&p, "POST", "192.0.2.24", &lan, None).clone_code(), Some(401));
+        assert!(pass(&seen(&p, "POST", "192.0.2.24", &[lan[0], lan[1], ("Authorization", "Bearer s3cret")], None)));
+        assert!(pass(&seen(&p, "POST", "192.0.2.24", &[lan[0], lan[1], ("Cookie", "a=b; mcp_token=s3cret")], None)));
+        match seen(&p, "GET", "192.0.2.24", &[lan[0]], Some("s3cret")) {
             Verdict::Pass { headers } => assert!(headers.contains("Set-Cookie: mcp_token=s3cret; HttpOnly")),
             v => panic!("{v:?}"),
         }
-        assert_eq!(seen(&p, "GET", "192.168.1.9", &[lan[0]], Some("wrong")).clone_code(), Some(401));
+        assert_eq!(seen(&p, "GET", "192.0.2.24", &[lan[0]], Some("wrong")).clone_code(), Some(401));
         // A rebinding page reaches loopback under its own host name: remote, so it needs the token.
         assert_eq!(seen(&p, "GET", "127.0.0.1", &[("Host", "rebind.evil.example:8800")], None).clone_code(), Some(401));
         // A proxy on this machine forwards the public host name: remote too.
@@ -318,7 +318,7 @@ mod tests {
         assert_eq!(origin_of("HTTP://x"), None);
         assert_eq!(origin_of("https://Dash.Example:8443/x").as_deref(), Some("https://dash.example:8443"));
         assert!(host_is_loopback("localhost:1") && host_is_loopback("[::1]:8800") && host_is_loopback("127.0.0.1"));
-        assert!(!host_is_loopback("localhost.evil.example:8800") && !host_is_loopback("10.0.0.1:8800"));
+        assert!(!host_is_loopback("localhost.evil.example:8800") && !host_is_loopback("198.51.100.14:8800"));
         assert!(!same_origin(Some("http://127.0.0.1:8800.evil.example"), Some("127.0.0.1:8800")));
         assert!(same_origin(Some("http://127.0.0.1:8800"), Some("localhost:8800")), "loopback names, one port");
         assert!(!same_origin(Some("http://127.0.0.1:9999"), Some("localhost:8800")), "another port is another origin");

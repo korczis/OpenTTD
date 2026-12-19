@@ -3760,6 +3760,9 @@ pub fn routes() -> Vec<Route> {
           None, crate::panel_strategy::h_strategy),
         r("POST", "/api/strategy/run", "strategyRun", "Run one strategist cycle now (also with PRISMATIC_STRATEGIST=0): with wait: true the answer is the cycle's record (parts, durations, errors, the plan.strategy event's sequence number), else 202 and the cycle runs in the background; 409 without a game", false,
           s(json!({"wait": {"type": "boolean"}}), &[]), crate::panel_strategy::h_strategy_run),
+        // The strategy digest (src/panel_digest.rs, tools/research/mcp-panel/rhai/digest.rhai).
+        r("GET", "/api/digest", "digest", "The strategy digest the digest service keeps for every running company of the AI: one company's latest digest (?company=, else the owner's, else the first) with its rank, share of the leader's value and its trend, profit per vehicle type against the leader's, money, what failed or was skipped, what the system proposed and why, the approvals waiting with their countdown and default verdict, and its alerts; its week, month and quarter histories; every company with a digest; every active alert; and the service's heartbeat (alive, or stale after stale_after_s). Read-only", false,
+          None, crate::panel_digest::h_digest),
         r("GET", "/api/blackboard", "blackboard", "The panel's blackboard, the shared working state of this instance: one key (?key=, 404 when absent) or every key under ?prefix=, each with its value, writer (by), revision, wall time (written_at), game date and its last values (history; ?history=0 leaves them out). strategy.* is the strategist's, mesh.* what it read from the Majordomus mesh. In the panel's memory: a restarted panel starts empty", false,
           None, crate::panel_strategy::h_blackboard),
         r("POST", "/api/blackboard", "blackboardWrite", "Write a blackboard key for scripts, pages and services to share ({key, value, by?}); the reserved strategy.* and mesh.* keys are refused (403). Published as a blackboard.write event", false,
@@ -4648,7 +4651,8 @@ mod tests {
         // /api/approve/all, /api/deny/all, /api/rules, /api/rules/remove).
         // And the in-game approvers (POST /api/approvers), and the one-time sign-in link (POST /api/owner/once).
         // And the Rust benchmark records (GET /api/bench), and the service scores (GET /api/services/scores).
-        assert_eq!(rs.len(), 95);
+        // And the strategy digest (GET /api/digest; panel_digest.rs).
+        assert_eq!(rs.len(), 96);
         for (m, p) in [("GET", "/api/status"), ("POST", "/api/console"), ("POST", "/api/rhai"), ("GET", "/api/news"), ("POST", "/api/news"),
                        ("GET", "/api/content"), ("POST", "/api/content/download"),
                        ("GET", "/api/ask"), ("POST", "/api/ask"), ("POST", "/api/instances/call"), ("GET", "/api/ui/classes"),
@@ -4663,7 +4667,7 @@ mod tests {
             "/api/scripts", "/api/script", "/api/script/check", "/api/script/save",
             "/api/services", "/api/services/start", "/api/services/stop", "/api/services/log", "/api/services/scores", "/api/rhai/functions", "/api/rhai/shared", "/api/rhai/shared/delete", "/api/rhai/debug", "/api/rhai/debug/command", "/api/bridge/observation", "/api/evidence",
             "/api/realworld", "/api/realworld/scenario", "/api/realworld/compile", "/api/town/model", "/api/town/live", "/api/mesh",
-            "/api/strategy", "/api/strategy/run", "/api/blackboard", "/api/battle/contestants", "/api/bench"].contains(&r.path)));
+            "/api/strategy", "/api/strategy/run", "/api/blackboard", "/api/battle/contestants", "/api/bench", "/api/digest"].contains(&r.path)));
     }
 
     /// A store with two runs of one instance: the older run's days must not feed the books.
@@ -5783,9 +5787,15 @@ mod tests {
         };
         let failing = script("failing-planner", "echo 'mcp-plan: towns: connection refused' >&2; exit 3");
         let air = json!({"portfolio": {"solver": "fixed", "chosen": [{"kind": "passengers", "mode": "air", "score": 3,
-            "a": {"id": 1, "name": "A"}, "b": {"id": 2, "name": "B"}, "options": [{"mode": "air"}]}]}, "reads": []});
+            "a": {"id": 1, "name": "A"}, "b": {"id": 2, "name": "B"}, "options": [{"mode": "air"}]}]}, "reads": [],
+            "outcome": {"0": {"verdict": "mismatch", "why": "air pays, the plan spends on road"}}});
         let fixed = script("fixed-planner", &format!("cat <<'JSON'\n{air}\nJSON"));
-        let (g, p) = bare_panel("2");
+        // Under --no-plan-bot: the flag turns off only the bot start's plan, never this route's.
+        let args = parse_args(&["--bin", "/nonexistent/openttd", "--panel-port", "2", "--no-plan-bot"].map(String::from)).unwrap();
+        assert!(!args.plan_bot);
+        let g = Game::new(args);
+        g.mcp_up.store(true, Ordering::SeqCst);
+        let p = Panel { game: g.clone(), routes: routes() };
         // PRISMATIC_PLANNER is read by this test only; both cases run here, one after the other.
         std::env::set_var("PRISMATIC_PLANNER", &failing);
         let since = g.bus.seq();
@@ -5807,6 +5817,11 @@ mod tests {
         assert_eq!(out["settings"], "air_a=1,air_b=2,air_planes=2");
         assert!(out["bot_settings"].get("unplanned").is_none());
         assert_eq!(out["started"], Value::Null, "planned, not started");
+        // The planner's outcome assessment is published as outcome.<company>, --no-plan-bot or not.
+        let shared = g.bus.since(since, &kinds_of("rhai.shared"), 50);
+        let outcome = shared.iter().find(|e| e["data"]["key"] == "outcome.0").unwrap_or_else(|| panic!("{shared:?}"));
+        assert_eq!(outcome["data"]["value"]["verdict"], "mismatch");
+        assert_eq!(outcome["data"]["writer"], crate::panel_bot::PLANNED_WRITER);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6194,13 +6209,13 @@ mod tests {
         let since = g.bus.seq();
         let body = r#"{"on": false}"#;
         let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        write!(c, "POST /api/auto-approve HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Panel-Peer: 10.9.9.9\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        write!(c, "POST /api/auto-approve HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Panel-Peer: 198.51.100.12\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
         let mut raw = String::new();
         let _ = c.read_to_string(&mut raw);
         assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
         let ev = governance_since(&g, since);
         assert_eq!(ev.len(), 1, "{ev:?}");
-        assert_eq!(ev[0]["peer"], json!("127.0.0.1"), "the claimed 10.9.9.9 is dropped");
+        assert_eq!(ev[0]["peer"], json!("127.0.0.1"), "the claimed 198.51.100.12 is dropped");
     }
 
     /// A 0600 file holding `text`, in a fresh directory of this test.

@@ -37,16 +37,27 @@ fn parse_record(text) {
     let rest = text.sub_string(head.len());
     let colon = rest.index_of(": ");
     if colon < 0 { return (); }
-    let slot = parse_int(rest.sub_string(0, colon));
+    // Human lifecycle messages share the prefix ("11 closed: ..."). Only a numeric slot
+    // followed by a record payload belongs to this protocol. A bad record never kills a round.
+    let number = rest.sub_string(0, colon);
+    if number == "" { return (); }
+    for c in number.chars() { if c < '0' || c > '9' { return (); } }
+    let slot = 0;
+    try { slot = parse_int(number); } catch { return (); }
+    if slot < 1 { return (); }
     let r = #{ slot: slot };
     for kv in rest.sub_string(colon + 2).split("|") {
         let eq = kv.index_of("=");
         if eq < 0 { continue; }
         let k = kv.sub_string(0, eq);
         let v = kv.sub_string(eq + 1);
-        r[k] = if k == "label" || k == "state" { v } else { parse_int(v) };
+        if k == "label" || k == "state" || k == "reason" { r[k] = v; }
+        else if ["a", "b", "st_a", "st_b", "cargo", "platforms", "len", "depot", "trains_max",
+                 "wagons_fit", "tiles", "double", "first", "target_trains", "target_wagons", "restored"].contains(k) {
+            try { r[k] = parse_int(v); } catch { return (); }
+        }
     }
-    if r.label == () || r.a == () || r.b == () { return (); }
+    if r.label == () || r.a == () || r.b == () || r.a < 0 || r.b < 0 { return (); }
     r
 }
 
@@ -65,6 +76,61 @@ fn records_from_events(events) {
     let out = [];
     for k in by_slot.keys() { out.push(by_slot[k]); }
     out.sort(|x, y| if x.company == y.company { x.slot - y.slot } else if `${x.company}` < `${y.company}` { -1 } else { 1 });
+    out
+}
+
+/// Fold a page of the unfiltered bus. last_seq is the bus head, NOT a page cursor. Advancing
+/// to it after 500 entries dropped the rest. New worlds invalidate every old line identity.
+fn fold_feed(previous, page) {
+    let s = previous ?? #{ since: 0, records: [], incomplete: false };
+    let fresh = [];
+    for e in page.events {
+        if e.seq <= s.since { continue; }
+        if s.since > 0 && e.seq != s.since + 1 { s.incomplete = true; }
+        s.since = e.seq;
+        if e.kind == "game.new_world" { s.records = []; s.incomplete = false; fresh = []; }
+        if e.kind != "ai.log" { continue; }
+        fresh.push(e);
+        let r = parse_record(e.data.text ?? "");
+        if r == () || e.data.company == () { continue; }
+        r.company = e.data.company;
+        r.observed_seq = e.seq;
+        s.records = s.records.filter(|old| old.company != r.company || old.slot != r.slot);
+        s.records.push(r);
+    }
+    s.fresh = fresh;
+    s.caught_up = s.since >= page.last_seq;
+    s
+}
+
+/// Bounded catch-up: the panel retains at most 5000 events; no loop can starve a service.
+fn poll_records(previous) {
+    let s = previous ?? #{ since: 0, records: [], incomplete: false };
+    let fresh = [];
+    for batch in 0..10 {
+        let page = events(s.since, "");
+        s = fold_feed(s, page);
+        fresh += s.fresh;
+        if s.caught_up || page.events.is_empty() { break; }
+    }
+    s.fresh = fresh;
+    s
+}
+
+/// One coherent main-thread capture, not a series of reads across simulation ticks. A missing
+/// resource is an error; it must not turn into an empty fleet or a false clean bill of health.
+fn capture(uris) {
+    let reply = rpc("tools/call", #{ name: "openttd.resources.read_many", arguments: #{ uris: uris } });
+    let body = parse_json(reply.content[0].text);
+    if body.ok != true { throw "rail capture failed"; }
+    let out = #{ tick: body.game_tick, date: body.game_date, derived_from: uris };
+    for uri in uris {
+        let found = body.resources.filter(|r| r.uri == uri);
+        if found.len() != 1 || found[0].ok != true || found[0].data.game_tick != body.game_tick {
+            throw `missing or incoherent resource: ${uri}`;
+        }
+        out[uri] = found[0].data.data;
+    }
     out
 }
 
@@ -114,15 +180,20 @@ fn lines_of(company, records, vehicles, stations, map_w) {
         // neighbour's catchment), else its tiles.
         let sa = station_by_id(stations, r.st_a ?? -1) ?? station_at(stations, r.a, map_w);
         let sb = station_by_id(stations, r.st_b ?? -1) ?? station_at(stations, r.b, map_w);
-        let closed = (r.state ?? "open") == "closed";
+        let closed = ["closed", "closing"].contains(r.state ?? "open");
         if r.company != () && r.company != company { continue; }
         // A line whose first station is gone (closed and cleared) belongs to nobody any more.
         if sa == () || sa.owner != company { continue; }
         let a = sa.id;
         let b = if sb == () { () } else { sb.id };
         let trains = [];
+        // Two lines can share both stations. The game's shared-order leader, rooted in the
+        // bot's first vehicle, distinguishes their fleets; station matching is legacy fallback.
+        let leader = vehicles.filter(|v| v.owner == company && v.id == r.first);
+        let group = if leader.is_empty() { () } else { leader[0].order_group };
         for v in vehicles {
             if v.type != "train" || v.owner != company { continue; }
+            if group != () && v.order_group != group { continue; }
             let st = order_stations(v);
             if a != () && b != () && st.contains(a) && st.contains(b) { trains.push(v); }
         }
@@ -160,6 +231,7 @@ fn line_stats(line) {
 /// when the line is fine as it is. Actions: "close", "lengthen", "add_train", "shrink".
 fn target(line, waiting, p) {
     if line.closed { return (); }
+    if line.record.state == "halted" || line.trains.some(|v| v.lost == true || v.stuck == true || v.crashed == true) { return (); }
     let s = line_stats(line);
     let r = line.record;
     if s.trains == 0 { return (); }
@@ -317,6 +389,7 @@ fn problems(company, lines, vehicles, warnings) {
         if v.type != "train" || v.owner != company { continue; }
         if v.crashed { out.push(#{ kind: "crashed", id: v.id, text: `train ${v.id} crashed at tile ${v.tile}` }); }
         if v.lost == true { out.push(#{ kind: "lost", id: v.id, text: `train ${v.id} is lost at tile ${v.tile} (no way to order ${v.current_order})` }); }
+        if v.stuck == true && v.loading != true { out.push(#{ kind: "reservation_wait", id: v.id, text: `train ${v.id} waits for a path reservation at tile ${v.tile}; duration needs history` }); }
         if v.broken_down == true { out.push(#{ kind: "broken_down", id: v.id, text: `train ${v.id} broken down at tile ${v.tile} (reliability ${v.reliability}%)` }); }
         if v.stopped && !v.in_depot && !v.crashed { out.push(#{ kind: "stopped", id: v.id, text: `train ${v.id} stopped outside a depot at tile ${v.tile}` }); }
         if v.max_age > 0 && v.age > v.max_age { out.push(#{ kind: "old", id: v.id, text: `train ${v.id} is ${v.age} days old (max ${v.max_age})` }); }
@@ -331,7 +404,7 @@ fn problems(company, lines, vehicles, warnings) {
 
 /// Where a problem kind sorts in a report, worst first.
 fn problem_rank(kind) {
-    let rank = #{ crashed: 0, lost: 1, unserved: 2, trainless_station: 3, warning: 4, broken_down: 5, stopped: 6, old: 7 };
+    let rank = #{ crashed: 0, lost: 1, reservation_wait: 2, unserved: 3, trainless_station: 4, warning: 5, broken_down: 6, stopped: 7, old: 8 };
     rank[kind] ?? 8
 }
 

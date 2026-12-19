@@ -74,8 +74,8 @@ evidence:
     recorded_at: 2026-11-25T04:03:28Z
   - covers: "validation_run"
     type: test
-    command: "cargo test --release --offline --no-default-features --manifest-path tools/research/mcp-rhai/Cargo.toml --bin mcp-rhai --bin mcp-hub --bin battlebrain --bin mcp-kernel-feed (lundra, ~/ow-records at ac35aa193a, submodule by algoglyph-pin install --no-npm)"
+    command: "cargo test --release --offline --no-default-features --manifest-path tools/research/mcp-rhai/Cargo.toml --bin mcp-rhai --bin mcp-hub --bin battlebrain --bin mcp-kernel-feed (build-host, ~/ow-records at ac35aa193a, submodule by algoglyph-pin install --no-npm)"
     result: "The issue's declared cargo validation, run 2026-11-25T04:42-04:44Z: battlebrain 81, mcp-hub 65, mcp-kernel-feed 37, mcp-rhai 87 passed, 0 failed, exit 0. tools/gate.sh change on the same tree passed algoglyph-pin check and algoglyph-contracts --check, then FAILED at refs check on a citation unrelated to this issue (PR #290's knowledge record, a file only on open PR #282)."
-    artifact: "lundra:~/ow-records.log"
+    artifact: "build-host:~/ow-records.log"
     commit: ac35aa193ab61a2e4f52c516fd18163f2d83a07e
     recorded_at: 2026-11-25T05:20:09Z

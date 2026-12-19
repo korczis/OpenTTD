@@ -95,8 +95,8 @@ Y+1. This puts the funnel code itself under the fitness check on every change.
 ## First measurement (2026-11-24)
 
 The run was `battle.py fitness` with lineup 0 only (PrismaticAI with default settings against
-AAAHogEx, LuDiAI AfterFix and AdmiralAI), on seed 930967890 for 6 years. It ran on lundra from a
-tmpfs copy of this branch's bot, with the binary of lundra's master checkout (`20261122-master-
+AAAHogEx, LuDiAI AfterFix and AdmiralAI), on seed 930967890 for 6 years. It ran on build-host from a
+tmpfs copy of this branch's bot, with the binary of build-host's master checkout (`20261122-master-
 g2a6a616221`). It was one bounded match, deterministic for that tree and binary, and it passed.
 PrismaticAI ended at 2.52M against AAAHogEx's 7.31M. The rail lines it logged, abridged:
 

@@ -37,11 +37,11 @@ unknown attribute, a follow-up that names no issue, or a closing marker with no 
 pie showData title Open findings by kind
     %% links: open-findings.md?col=Kind&filter=blocked#findings | open-findings.md?col=Kind&filter=out-of-scope#findings | open-findings.md?col=Kind&filter=not-run#findings | open-findings.md?col=Kind&filter=partial#findings | open-findings.md?col=Kind&filter=staged#findings | open-findings.md?col=Kind&filter=failed#findings | open-findings.md?col=Kind&filter=unreviewed#findings | open-findings.md?col=Kind&filter=handoff#findings
     "blocked" : 81
-    "out-of-scope" : 58
-    "not-run" : 29
+    "out-of-scope" : 59
+    "not-run" : 30
     "partial" : 17
     "staged" : 16
-    "failed" : 10
+    "failed" : 11
     "unreviewed" : 9
     "handoff" : 4
 ```
@@ -53,9 +53,9 @@ pie showData title Open findings by kind
 | Kind | Count | Meaning |
 |---|---|---|
 | blocked | 81 | An open issue waits on an issue that is not done; the follow-up is what it waits on |
-| out-of-scope | 58 | A finished issue left this out (its non_scope) and no open issue names it |
-| failed | 10 | A run or check the records say failed |
-| not-run | 29 | A validation the records say did not run |
+| out-of-scope | 59 | A finished issue left this out (its non_scope) and no open issue names it |
+| failed | 11 | A run or check the records say failed |
+| not-run | 30 | A validation the records say did not run |
 | partial | 17 | A capability or run the records say is only partly there |
 | staged | 16 | Designed and written down, not implemented |
 | handoff | 4 | A change asked of another repository; nothing in this one can close it |
@@ -187,6 +187,7 @@ pie showData title Open findings by kind
 | out-of-scope | Behaviour changes; this issue edits comments and documentation only | [I0111](../.ai/repo/project/issues/I0111.yaml):15 | none — needs an issue | DERIVED |
 | out-of-scope | Changing what any feature does | [I0112](../.ai/repo/project/issues/I0112.yaml):13 | none — needs an issue | DERIVED |
 | out-of-scope | Generated regions between majordomus:begin/end markers (edit the policy or templates instead) | [I0112](../.ai/repo/project/issues/I0112.yaml):14 | none — needs an issue | DERIVED |
+| out-of-scope | Fixing the gaps themselves; each live gap points to the issue that owns it | [I0113](../.ai/repo/project/issues/I0113.yaml):14 | none — needs an issue | DERIVED |
 | out-of-scope | Implementing missing capabilities; a missing one is a row with status NOT RUN or OPEN and the issue that owns it | [I0114](../.ai/repo/project/issues/I0114.yaml):18 | none — needs an issue | DERIVED |
 | out-of-scope | The C++ tool openttd.ai.set_settings (its own branch, feature/mcp-ai-set-settings-atomic) | [I0117](../.ai/repo/project/issues/I0117.yaml):18 | none — needs an issue | DERIVED |
 | out-of-scope | The live pull on :8800 | [I0117](../.ai/repo/project/issues/I0117.yaml):19 | none — needs an issue | DERIVED |
@@ -204,14 +205,15 @@ pie showData title Open findings by kind
 | out-of-scope | Pinning AlgoGlyph as a submodule (feature/algoglyph-submodule) | [I0228](../.ai/repo/project/issues/I0228.yaml):20 | none — needs an issue | DERIVED |
 | out-of-scope | Routing the planner's kernel calls through the matcher (feature/planner-kernels-by-capability) | [I0228](../.ai/repo/project/issues/I0228.yaml):21 | none — needs an issue | DERIVED |
 | failed | the gate is FAIL on master for that unrelated reason, not PASS. | [I0110](../.ai/repo/project/issues/I0110.yaml):52 | none — needs an issue | OBSERVED |
-| failed | -G 15805 with the live-like match settings does not regenerate live game 15805's map: none of its towns appears in the headless log (2026-11-24, lundra, 20261122-master-g2a6a616221). The planned arm is a fixed slot set, not the live plan, and the start of 15805 cannot be… | [research/ai-battle/README.md](ai-battle/README.md):782 | none — needs an issue | OBSERVED |
+| failed | doctor 0 FAIL lines (run on 99e98b8adc, the parent of the observed commit); | [I0113](../.ai/repo/project/issues/I0113.yaml):41 | none — needs an issue | OBSERVED |
+| failed | -G 15805 with the live-like match settings does not regenerate live game 15805's map: none of its towns appears in the headless log (2026-11-24, build-host, 20261122-master-g2a6a616221). The planned arm is a fixed slot set, not the live plan, and the start of 15805 cannot be… | [research/ai-battle/README.md](ai-battle/README.md):782 | none — needs an issue | OBSERVED |
 | failed | On the 15805 save, master's PrismaticAI runs 3 trains instead of 1. Its value after four years is 151k against the old code's 309k, and 0.029 of AAAHogEx, under the live ratio of 0.050. More lines do not yet mean more value on this map. | [research/ai-battle/README.md](ai-battle/README.md):805 | none — needs an issue | OBSERVED |
 | failed | On seed 4242 the self-steward lineup hoards after the change (hoards:1964-04..1966-01:716618->1549902@60v), where it did not before. Producers that rivals claimed are no longer candidates, and the bot has no other sink for the money. The gate's seed passes. The sink that is… | [research/incident-2026-11-22-sibling-industries.md](incident-2026-11-22-sibling-industries.md):221 | none — needs an issue | OBSERVED |
 | failed | A line whose track is finished but whose locomotive is refused for money is left on the map with no train, and the bot forgets it: BuildTrain returns -1 and the line never enters RAIL_LINES. In this game that happened to two lines with 303 rail pieces and 11 bridges. #234's… | [research/incident-2026-11-23-live-game-15805.md](incident-2026-11-23-live-game-15805.md):204 | none — needs an issue | OBSERVED |
 | failed | A line that is given up leaves its stations and track behind. Ten of company 0's 12 rail stations have no train. Two of those lines (Wruntwood, Wetston) have no train because of the finding above. The other three (Flardingham - Dretford, Ponninghall - Harnwell, Sunfingburg Farm… | [research/incident-2026-11-23-live-game-15805.md](incident-2026-11-23-live-game-15805.md):211 | none — needs an issue | OBSERVED |
 | failed | The 29 set_setting calls of the re-plan of 1952-05 waited for approval and never reached the bot. It still runs the slots of 1950-02-08. The store has no record of how those approvals ended. | [research/incident-2026-11-23-live-game-15805.md](incident-2026-11-23-live-game-15805.md):255 | none — needs an issue | OBSERVED |
 | failed | In that round track-planning found a route on the map for none of the 21 rail lines, so no line went to the bot unpriced and the round held. | [research/mechanisms/planner-and-algoglyph.md](mechanisms/planner-and-algoglyph.md):148 | none — needs an issue | OBSERVED |
-| failed | One replay of one code does not separate the two codes on these saves. The same pre-fix code eb0d839ce0 on deploy-225.sav was worth 151,321 (0.029) on lundra on 2026-11-24 (AI battle README). Here it was worth 313,078 (0.055). The two runs differ in binary build and host, so… | [research/replay-2026-11-25-after-fixes.md](replay-2026-11-25-after-fixes.md):121 | none — needs an issue | OBSERVED |
+| failed | One replay of one code does not separate the two codes on these saves. The same pre-fix code eb0d839ce0 on deploy-225.sav was worth 151,321 (0.029) on build-host on 2026-11-24 (AI battle README). Here it was worth 313,078 (0.055). The two runs differ in binary build and host,… | [research/replay-2026-11-25-after-fixes.md](replay-2026-11-25-after-fixes.md):121 | none — needs an issue | OBSERVED |
 | failed | On both rich saves, master's capital allocator (#276) was idle in all 16 quarters. On final-15805 it bought one train while money rose from 0.74M to 1.19M; on 21647 it bought nothing while money rose from 32.3M to 36.4M. With #285, final-21647-1992.sav is the same: 0 purchases… | [research/replay-2026-11-25-after-fixes.md](replay-2026-11-25-after-fixes.md):171 | none — needs an issue | OBSERVED |
 | not-run | without a base set: ctest 94/94 PASS with -E '^regression', regression reported NOT RUN with a pointer to research/baseset-prerequisite-macos.md, change: PARTIAL (exit 3), no 120 s timeouts; | [I0028](../.ai/repo/project/issues/I0028.yaml):35 | none — needs an issue | OBSERVED |
 | not-run | The economy loop (mcp-human game: reinforce, borrow) is implemented but NOT RUN yet. | [I0045](../.ai/repo/project/issues/I0045.yaml):48 | none — needs an issue | OBSERVED |
@@ -222,6 +224,7 @@ pie showData title Open findings by kind
 | not-run | NOT RUN: any live decision (shadow only); | [I0096](../.ai/repo/project/issues/I0096.yaml):49 | none — needs an issue | OBSERVED |
 | not-run | NOT RUN: a live pull (needs the owner's approval and p1's go-ahead); | [I0097](../.ai/repo/project/issues/I0097.yaml):46 | none — needs an issue | OBSERVED |
 | not-run | NOT RUN: tools/gate.sh change (Mac under its 35 GiB disk floor, then and now). | [I0110](../.ai/repo/project/issues/I0110.yaml):45 | none — needs an issue | OBSERVED |
+| not-run | NOT RUN: tools/gate.sh (records-only diff, no compiled or tested file changed); | [I0113](../.ai/repo/project/issues/I0113.yaml):41 | none — needs an issue | OBSERVED |
 | not-run | NOT RUN: tools/gate.sh change (Mac under its 35 GiB disk floor). | [I0114](../.ai/repo/project/issues/I0114.yaml):45 | none — needs an issue | OBSERVED |
 | not-run | NOT RUN: the OpenTTD build of tools/gate.sh change, because the Mac is under the 35 GiB disk floor (31 GiB free after freeing 8.6 GB of my merged build outputs); | [I0117](../.ai/repo/project/issues/I0117.yaml):45 | none — needs an issue | OBSERVED |
 | not-run | NOT RUN: tools/gate.sh change (Mac under its 35 GiB disk floor; | [I0117](../.ai/repo/project/issues/I0117.yaml):52 | none — needs an issue | OBSERVED |

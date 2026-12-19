@@ -456,7 +456,7 @@ decides when a measurement may change a default.
 | [A research-instrumented build and a default build of the same commit are network-compatible, so they join one game](.ai/repo/knowledge/curated/a-research-build-and-a-default-build-join-the-same-game.md) | Before running a multiplayer experiment that mixes binaries built with different CMake options. |
 | [Bash reads a running script by byte offset: edit it only by appending](.ai/repo/knowledge/curated/a-running-bash-script-is-read-by-offset.md) | Before editing a tools/research shell script (mcp-duel, mcp-e2e, gate.sh ...) while a run of it may be in progress. |
 | [While a panel runs, no other process can open its DuckDB store, not even read-only](.ai/repo/knowledge/curated/a-running-panels-duckdb-store-is-locked-to-other-processes.md) | When a tool, agent or the duckdb CLI wants a panel's store (~/.local/state/prismatic-mcp/store/.duckdb) during a run. |
-| [When this Mac is over its build limits, mcp-rhai is built and tested on lundra, with the owner's libduckdb in user space](.ai/repo/knowledge/curated/a-rust-build-goes-to-lundra-when-this-mac-is-over-its-limits.md) | Before a cargo build or test of tools/research/mcp-rhai while disk is under 35 GiB free or load is far above the core count; how the build is offloaded and what it can and cannot prove. |
+| [When this Mac is over its build limits, mcp-rhai is built and tested on build-host, with the owner's libduckdb in user space](.ai/repo/knowledge/curated/a-rust-build-goes-to-build-host-when-this-mac-is-over-its-limits.md) | Before a cargo build or test of tools/research/mcp-rhai while disk is under 35 GiB free or load is far above the core count; how the build is offloaded and what it can and cannot prove. |
 | [A script that issues a command from its constructor, Save, Load or a valuator dies with a fatal error](.ai/repo/knowledge/curated/a-script-command-outside-a-suspendable-context-is-fatal.md) | When generating or bridging an AI or Game Script (PrismaticAI and similar). |
 | [A path search in an AI script spends game time: raise the opcode budget and weight the heuristic](.ai/repo/knowledge/curated/a-script-path-search-spends-game-time.md) | When a Squirrel AI (PrismaticAI) plans long rail or road lines, or an A/B run shows a bot idle for months. |
 | [A command flagged CommandFlag::Server, posted from a network client, gets that client kicked, and nothing on the client stops it being sent](.ai/repo/knowledge/curated/a-server-only-command-from-a-network-client-kicks-it.md) | Before an MCP tool, a bot or injected input posts a command from a GUI client's process. |
@@ -793,9 +793,9 @@ from the code. The right-hand column says what was counted.
 | **24** | [live MCP resources (`openttd://…`): map, towns, stations, vehicles, companies, …](research/prismatic-mcp/07-resource-catalog.md) | `^\s*\{"openttd://` in `src/prismatic_mcp/prismatic_mcp_server.cpp` |
 | **73** | [unit test cases for the MCP server (Catch2, `[prismatic_mcp]`)](research/prismatic-mcp/09-testing.md) | `^TEST_CASE\(` in `src/tests/test_prismatic_mcp.cpp` |
 | **80** | [recorded bot-vs-bot duels, each with its JSON and its write-up](tools/research/mcp-duel) | tracked files `research/results/duel-*.json` |
-| **71** | [research tools and checks (`tools/research/*`, shell and Python)](research/tooling.md) | tracked files `tools/research/*` |
+| **73** | [research tools and checks (`tools/research/*`, shell and Python)](research/tooling.md) | tracked files `tools/research/*` |
 | **13** | [Rust programs: panel, hub, planner, Rhai runner, coverage, …](research/mcp-control.md) | tracked files `tools/research/mcp-rhai/src/bin/*.rs` |
-| **27** | [Rhai scripts that drive a live game (director, narrator, steward, …)](research/mcp-control.md) | tracked files `tools/research/mcp-panel/rhai/*.rhai` |
+| **28** | [Rhai scripts that drive a live game (director, narrator, steward, …)](research/mcp-control.md) | tracked files `tools/research/mcp-panel/rhai/*.rhai` |
 | **40** | [architecture decisions (ADRs)](.ai/repo/adrs/README.md) | tracked files `.ai/repo/adrs/0*.md` |
 | **224** | [planned issues, each with its evidence](.ai/repo/project/README.md) | tracked files `.ai/repo/project/issues/*.yaml` |
 | **101** | [knowledge records (curated and candidates)](.ai/repo/knowledge/README.md) | tracked files `.ai/repo/knowledge/*/*.md` |
@@ -804,9 +804,9 @@ from the code. The right-hand column says what was counted.
 <!-- surfaces:begin facts group=tooling as=pie -->
 ```mermaid
 pie showData title Counted from the sources: tooling
-    "research tools and checks (tools/research/, shell and Python)" : 71
+    "research tools and checks (tools/research/, shell and Python)" : 73
     "Rust programs: panel, hub, planner, Rhai runner, coverage, …" : 13
-    "Rhai scripts that drive a live game (director, narrator, steward, …)" : 27
+    "Rhai scripts that drive a live game (director, narrator, steward, …)" : 28
 ```
 <!-- surfaces:end facts -->
 
@@ -1368,6 +1368,7 @@ itself (generated):
 | [Control loops audit: why nothing reacted while we fell behind](research/control-loops-audit.md) | RESEARCH-ONLY. A read-only audit of the owner's live game of 2026-11-22/23 (panel :8800, server :3979, MCP :8731), made on 2026-11-23. Company 0 (company 1 in the game) runs PrismaticAI; company 1 runs AAAHogEx, the... |
 | [Co-play: the owner and the bot in one company](research/coplay.md) | RESEARCH-ONLY, UNSTABLE. A server-side join policy behind OPTION_RESEARCH_INSTRUMENTATION. Default off. |
 | [Design note: the owner's companies settle their approvals by a countdown](research/design-approval-countdown-owner-companies.md) | RESEARCH-ONLY. Status: revision 2, not implemented. It went to review before any code, under the owner's order of 2026-11-23 to consult other models and peers first. Peer session openttd-36 reviewed it. A three-pass... |
+| [Design: a net-investment hoard rule for the fitness check](research/design-net-investment-hoard-rule.md) | RESEARCH-ONLY. A design for review; nothing here is implemented yet. Owner of the work item: session openttd-7d (R1b in research/analysis-2026-11-23-why-prismatic-loses.md). Reviewer: openttd-36, whose conditions are... |
 | [Duel evidence audit and a frozen duel set](research/duel-evidence-audit.md) | RESEARCH-ONLY. What the recorded duels (research/results/duel-.json) hold constant and what they let vary, and one set of duels run with every input frozen and named. Tool: tools/research/mcp-duel; scoreboard:... |
 | [Experiment report:](research/experiment-template.md) | List the exact commands run and their outcome. Don't summarize away detail — "ran the tests" is not enough, "tools/gate.sh change -> exit 0, 98/98 tests" is. |
 | [Failure regimes](research/failure-regimes.md) | RESEARCH-ONLY. A failure regime is a failure that lasts: a company that stops expanding while its rivals grow, falls behind the strongest rival faster than the rest of the field, runs a mode whose vehicles lose... |
@@ -1658,7 +1659,7 @@ Milestones of the plan with the issues done and still open, derived from the iss
 | M7 | [NoirGFX: the game in the owner's SIG NIHL noir, from OpenGFX and Kenney models](.ai/repo/project/milestones/the-game-wears-the-owners-noir-style.yaml) | 1/1 | — |
 | M8 | [Planning decisions read recorded history from the store and publish what they chose as data](.ai/repo/project/milestones/planning-is-generated-from-recorded-history.yaml) | 7/7 | — |
 | M9 | [Rhai is a live IDE: edited, run, debugged and inspected in the panel, and it reaches Prismatic's models and blackboard](.ai/repo/project/milestones/rhai-is-a-live-ide.yaml) | 6/6 | — |
-| M10 | [Every status surface and record says what the code does today, and a capability matrix proves it](.ai/repo/project/milestones/records-and-status-tell-the-truth.yaml) | 5/8 | I0113, I0115, I0116 |
+| M10 | [Every status surface and record says what the code does today, and a capability matrix proves it](.ai/repo/project/milestones/records-and-status-tell-the-truth.yaml) | 6/8 | I0115, I0116 |
 | M11 | [The fork's own toolchain carries no open dependency vulnerability, and new alerts are seen and triaged](.ai/repo/project/milestones/the-toolchain-carries-no-known-vulnerability.yaml) | 1/1 | — |
 | M12 | [Every changed line is run by a test, and a coverage gate refuses a change whose new lines no test ran](.ai/repo/project/milestones/every-changed-line-is-tested.yaml) | 0/4 | I0180, I0181, I0189, I0190 |
 | M13 | [Every AI battle match records why each company won or lost, with the settings it actually ran under, and replays identically on another arena](.ai/repo/project/milestones/every-battle-match-explains-itself.yaml) | 0/7 | I0118, I0119, I0120, I0121, I0122, I0123, I0124 |
@@ -1692,7 +1693,7 @@ xychart-beta
     %% series: Issues done | Issues planned
     %% links: .ai/repo/project/milestones/the-fork-is-a-governed-research-target.yaml | .ai/repo/project/milestones/a-change-is-validated-in-cost-tiers.yaml | .ai/repo/project/milestones/internals-are-observable-with-recorded-provenance.yaml | .ai/repo/project/milestones/prismatic-steers-a-company-through-the-bridge.yaml | .ai/repo/project/milestones/an-agent-reaches-the-game-over-mcp.yaml | .ai/repo/project/milestones/the-fork-is-published-supervised-and-current.yaml | .ai/repo/project/milestones/the-game-wears-the-owners-noir-style.yaml | .ai/repo/project/milestones/planning-is-generated-from-recorded-history.yaml | .ai/repo/project/milestones/rhai-is-a-live-ide.yaml | .ai/repo/project/milestones/records-and-status-tell-the-truth.yaml | .ai/repo/project/milestones/the-toolchain-carries-no-known-vulnerability.yaml | .ai/repo/project/milestones/every-changed-line-is-tested.yaml | .ai/repo/project/milestones/every-battle-match-explains-itself.yaml | .ai/repo/project/milestones/prismatic-ai-grows-its-fleet-and-survives-its-own-failures.yaml | .ai/repo/project/milestones/the-planner-reads-one-coherent-priced-world.yaml | .ai/repo/project/milestones/battlebrain-decides-live-with-rollback.yaml | .ai/repo/project/milestones/evaluations-are-fair-pre-registered-and-paired.yaml | .ai/repo/project/milestones/prismatic-closes-one-real-loop.yaml | .ai/repo/project/milestones/governed-access-is-authenticated-and-every-capability-reaches-every-surface.yaml | .ai/repo/project/milestones/the-live-agent-workbench.yaml | .ai/repo/project/milestones/the-panel-has-integrity.yaml | .ai/repo/project/milestones/algoglyph-is-accountable.yaml | .ai/repo/project/milestones/a-remote-human-plays-the-bot.yaml | .ai/repo/project/milestones/the-strategy-is-reviewed-on-a-cadence.yaml
     y-axis "Issues done" 0 --> 58.3
-    bar [2, 4, 8, 12, 53, 7, 1, 7, 6, 5, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]
+    bar [2, 4, 8, 12, 53, 7, 1, 7, 6, 6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]
     line [2, 4, 8, 12, 53, 7, 1, 7, 6, 8, 1, 4, 7, 13, 12, 11, 7, 12, 7, 10, 8, 7, 2, 15]
 ```
 <!-- surfaces:end ai-plan -->

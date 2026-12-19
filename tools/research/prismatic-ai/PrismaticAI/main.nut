@@ -832,9 +832,6 @@ function PrismaticAI::Start() {
 		}
 		/* Every rail line keeps a train: one lost at a level crossing or sold is replaced, and a line
 		 * that never had one (KeepTrainlessLine, AdoptTrainlessLines) gets its first. */
-		PrismaticAI.KeepLinesServed(b.cash_reserve);
-		/* The growth funnel's heartbeat counts and, once a game year, its lines (funnel.nut). */
-		PrismaticAI.FunnelTick(b);
 		/* Each line runs what the steward's targets say (lines.nut), and its record is logged again
 		 * once a game month so a steward started late still finds it. */
 		/* With self_steward, the bot sets its own line targets once a game month (steward.nut). */
@@ -845,12 +842,21 @@ function PrismaticAI::Start() {
 			if (!frozen) this.FeedStations(b);
 		}
 		this.ReconcileLines(b.cash_reserve);
+		/* Replenishment consumes the same effective target as reconciliation, after closures have
+		 * been decided. A self-steward closure must never buy a replacement for the train it sold. */
+		this.KeepLinesServed(b.cash_reserve);
+		/* The growth funnel's heartbeat counts and, once a game year, its lines (funnel.nut). */
+		PrismaticAI.FunnelTick(b);
 		/* Better engines than the ones it runs replace them at their next depot visit (modernize.nut). */
 		/* Only with money idle (b.rich): a replacement costs a new vehicle's price (modernize.nut). */
 		if (b.modernize == 1 && PrismaticAI.MonthKey() != this.month) {
 			if (b.rich) this.Modernize(b);
 			else PrismaticAI.ModernizeHold();
 		}
+		/* A vehicle past its age whose model is no longer built gets the best one that is (modernize.nut). */
+		if (PrismaticAI.MonthKey() != this.month) this.RenewUnbuildable();
+		/* Trains reach their depot behind the platform only when sent (modernize.nut ServiceDue). */
+		if (PrismaticAI.MonthKey() != this.month) this.ServiceDue();
 		/* Track follows engines: one network a month moves to a better rail type it can afford (infra.nut). */
 		if (!frozen && b.rich && b.upgrade_track == 1 && PrismaticAI.MonthKey() != this.month) this.UpgradeTrack(b);
 		/* New models offered to us first: taken, like AAAHogEx does (modernize.nut). */

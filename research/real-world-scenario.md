@@ -295,11 +295,11 @@ So the slice closes with these NOT RUN, each because it needs a build the disk f
 
 Two of the three were run afterwards, on 2026-11-22, when the owner asked in session b841bd49 to
 finish everything ("ano, vse dotahni / porad se s ostatnimi llms/ais/nodes/peers"). This Mac was
-still under the floor, so they ran on lundra, a tailnet build host. The run used Linux Mint 22.3
-with GCC and CMake there, and a detached worktree of its own under `~/ow07`, outside lundra's
+still under the floor, so they ran on build-host, a tailnet build host. The run used Linux Mint 22.3
+with GCC and CMake there, and a detached worktree of its own under `~/ow07`, outside build-host's
 checkout. The third, the external schema validator, ran the same day (below).
 
-The build was dedicated (`-DOPTION_DEDICATED=ON`), because lundra has no SDL3 or Allegro, so the
+The build was dedicated (`-DOPTION_DEDICATED=ON`), because build-host has no SDL3 or Allegro, so the
 GUI was not compiled. The liblzma headers came from `apt-get download liblzma-dev`, unpacked in user
 space, with no package installed, so the regression saves load. A research build of the slice state
 then ran these checks:
@@ -359,7 +359,7 @@ Mac, so nothing was downloaded.
   `license` removed, and the scenario with an entity's `evidence` set to `VERIFIED`.
 - `fixtures/springfield/nominatim.json` is a raw Nominatim response used by the resolver tests, not
   a snapshot, and the schema rightly refuses it.
-- The live Olomouc snapshot was not kept after the lundra run, so it was not validated externally.
+- The live Olomouc snapshot was not kept after the build-host run, so it was not validated externally.
 
 ## Validation
 

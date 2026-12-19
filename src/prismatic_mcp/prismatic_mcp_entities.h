@@ -17,7 +17,9 @@ namespace PrismaticMCP::Entities {
 /**
  * Every primary vehicle (the front of a train, a road vehicle, a ship, an aircraft) with its id,
  * unit number, type, owner, engine, tile, stopped/in-depot/crashed state, cargo, profits, current
- * order and order list (type and destination). Read-only. Main thread only.
+ * order and order list (type and destination). Also loading, the train's reservation-waiting
+ * flag (stuck, not necessarily a deadlock), direction and shared-order leader (order_group).
+ * Read-only. Main thread only.
  * @return {"vehicles": [...]}.
  */
 nlohmann::json Vehicles();

@@ -292,7 +292,7 @@ function PrismaticAI::SelfSteward(stamped = false) {
 	STEWARD_STATE_YEAR = year;
 	local judge_age = PrismaticAI.JudgeAge();
 	foreach (i, line in RAIL_LINES) {
-		if (line.closed) continue;
+		if (line.closed || ("closing" in line) || PrismaticAI.LineHalted(line)) continue;
 		local slot = i + 1;
 		if (PrismaticAI.LineTarget(slot, "trains") >= 0 || PrismaticAI.LineTarget(slot, "wagons") >= 0) continue;
 		if (!("wagons_fit" in line)) PrismaticAI.LineRecord(slot, line);

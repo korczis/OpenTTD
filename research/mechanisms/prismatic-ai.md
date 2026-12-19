@@ -40,7 +40,20 @@ flowchart TB
   fleet, line reconciliation and the loan. The passenger pair takes a heartbeat in which the bot
   started no own freight line. Once it has waited two game years it may take any heartbeat
   (`PairDue`, `TryRailPair`).
-  Old vehicles are renewed by the game's own autorenew.
+  Old vehicles are renewed by the game's own autorenew, which works only in a depot. A train
+  looks for a depot by itself only within 20 tiles of its path, and the bot's depot stands behind a
+  terminus platform, so its trains never went there. Once a game month the bot now sends up to
+  three trains to a depot for service, the most worn first (`modernize.nut` `ServiceDue`). A train
+  goes when it is due for renewal, when an autoreplace rule waits for its engine, or when it is
+  worn to half its engine's reliability. One that has not arrived after 60 days is called back,
+  its tile is logged, and it is left alone for a year. A train due for renewal whose model is no
+  longer built moves into the `PrismaticAI renew` group, whose rule gives it the best engine that
+  fits (`RenewUnbuildable`). A train stopped in a depot two monthly looks in a row is started again
+  when a line owns it, and otherwise loses its orders and joins a line or is sold
+  (`events.nut` `LookAfterVehicles`). In a replay of the owner's game 21647 (save of 1992-03, a
+  loaded host) master replaced none of its five old-model trains at reliability 0 in ten months.
+  This version replaced three of them. Two never reached their depot and are logged with their
+  tiles.
 - **A plan is added on top of the autopilot** (`main.nut` `Behaviour`). With `autopilot=1` a
   planned bot keeps the autopilot's floors: at least 10 own lines, up to 30 routes, intercity roads,
   at most a 5000 reserve. Producers nobody serves are taken by rivals within the first years, and a
@@ -54,14 +67,16 @@ flowchart TB
   agree. Until then it is never tried or marked tried. The test hook `test_freight_slots` drives
   every case.
 - **Rail a train can always run** (`rail.nut`). No 90-degree turn anywhere (`Turns90`, because
-  `pf.forbid_90_deg` is on by default). Termini with two platforms joined by a throat with path
-  signals. A terminus takes the catching site with the most cargo on the axis toward the other end,
-  then on the other axis, then with its exit reversed: flat land first, then sloped land on
-  foundations where `construction.build_on_slopes` allows it, and a levelled site last
-  (`BuildRailStationAt`). A line search gets a node budget by its distance (`RAIL_NODES_PER_TILE`), so one that
-  cannot succeed stops instead of trying every tile it can reach. The laid line is walked (`VerifyRailLine`) before a
-  train is bought. The depot stands
-  behind a platform. Platform length and wagons follow demand (`PlatformPlan`).
+  `pf.forbid_90_deg` is on by default), a re-plan of a re-plan included. Termini with two
+  platforms joined by a throat with path signals. A terminus takes the catching site with the most
+  cargo on the axis toward the other end, then on the other axis, then with its exit reversed: flat
+  land first, then sloped land on foundations where `construction.build_on_slopes` allows it, and a
+  levelled site last (`BuildRailStationAt`). A line search gets a node budget by its distance
+  (`RAIL_NODES_PER_TILE`), so one that cannot succeed stops instead of trying every tile it can
+  reach. The laid line is walked for gaps (`VerifyRailLine`) and for 90-degree turns
+  (`RailLineTurns90`) before a train is bought. The depot stands behind a platform, else beside
+  the line where neither way out turns 90 degrees. Platform length and wagons follow demand
+  (`PlatformPlan`).
 - **Road stops and depots a bus can always use** (`roadstop.nut`). A stop is drive-through on a
   straight road first, and a bay only where no such road is near. A road depot is reused when it
   lies on the road network of the stop it serves. A new depot faces only a road piece reachable
@@ -102,7 +117,10 @@ flowchart TB
   (`VerifyRailLine` lays a missing piece again, `RailWalk` follows the track from one station to
   the other, `RepairDepot` joins or rebuilds the depot); a train whose line cannot be repaired is
   sold and the line gets no new train until a monthly walk finds it whole; a line whose trains get
-  lost on a track that does join its stations takes no new train either. A losing vehicle on a
+  lost on a track that does join its stations takes no new train either. The game sends no event
+  for a train that "can't find a path to continue"; one that stands still on the same tile for
+  as long as the game waits before that news (2 x `pf.wait_for_pbs_path` days) takes the same
+  path (`FollowStuck`). A losing vehicle on a
   broken route is sold; on a whole one the fleet's two-year rule and the steward judge it. Once a
   month a vehicle stopped in a depot with no orders gets a line's orders or is sold.
 - **Every build step checks the game's answer.** A step that fails is logged and skipped; the
