@@ -1,0 +1,477 @@
+diff --git a/.ai/repo/rules/project/prismatic-ai-is-judged-against-its-strongest-rival.v1.md b/.ai/repo/rules/project/prismatic-ai-is-judged-against-its-strongest-rival.v1.md
+new file mode 100644
+index 0000000000..27c9414ed3
+--- /dev/null
++++ b/.ai/repo/rules/project/prismatic-ai-is-judged-against-its-strongest-rival.v1.md
+@@ -0,0 +1,69 @@
++---
++id: project.prismatic-ai-is-judged-against-its-strongest-rival
++version: 1
++kind: rule
++title: PrismaticAI is judged by its value ratio to the strongest rival over several seeds, never by wins over a copy of itself or by rank
++description: battle.py fitness plays the default PrismaticAI against AAAHogEx and two more BaNaNaS AIs on every seed of battle.json fitness.rival and fails when the geometric mean of its company value over AAAHogEx's falls below fitness.rival.floor; battle.py check refuses a missing or weakened rival gate. A claim that a configuration plays better (a default, a live game's start settings) names that ratio.
++statement: Keep the default PrismaticAI's value ratio to AAAHogEx over the fitness.rival seeds at or above fitness.rival.floor, never lower the floor or drop a seed to make a change pass, and back any claim that a configuration plays better with its ratio to the strongest rival over several seeds, not with wins over a copy of PrismaticAI, points or a leaderboard rank.
++status: active
++class: blocking
++depends_on: [project.prismatic-ai-passes-the-headless-fitness-check@1, project.never-report-unrun-validation-as-pass@1]
++tags: [prismatic-ai, ai-battle, regression, evaluation, enforcement]
++---
++
++# Rationale
++
++A week of tuning chose a strategy that loses every game to AAAHogEx
++([research/strategy-postmortem.md](../../../../research/strategy-postmortem.md)). AAAHogEx won all
++15,065 recorded battle matches it played. Every decision was judged by something other than the
++gap to that rival:
++
++- the duels' "won" was a win over a copy of PrismaticAI (68 of 80);
++- the GA scored rank points, which tie at second place, plus a log gap weighted 0.1, over six matches;
++- promotions paired a configuration with the bot's own previous default;
++- the gates judged absolute health and "never last" on one seed;
++- the live game's start settings were the top PrismaticAI row of a leaderboard (six matches).
++
++Each promotion and fix reported a gain over the bot's previous self, from +5% to +31%. The default's
++geometric-mean value ratio to AAAHogEx stayed at 0.149 to 0.164 from 2026-11-20 to 2026-11-22. A
++planned start that duels showed winning cost 35-70% against the real field when it was finally
++measured there.
++
++# Required behaviour
++
++- `battle.json` `fitness.rival` names the contestant (`PrismaticAI`, the default), the rival
++  (`AAAHogEx`), the fitness lineup they play in, at least three seeds, the `floor` and the
++  `baseline` it came from (ratio, tree, binary, date, per-seed figures).
++- `tools/gate.sh change` runs `battle.py fitness` on every change under
++  `tools/research/prismatic-ai` or `tools/research/ai-battle`, and the fitness check plays the
++  rival lineup on every rival seed. It prints each seed's ratio and the geometric mean on every
++  run, PASS or FAIL.
++- Never lower `floor`, remove a seed or change the rival or its lineup to make a change pass.
++  Fix the bot. Re-baselining, after a new arena bundle or a new rival version, records the new
++  per-seed figures and an owner decision.
++- A change that lifts the ratio may raise `floor` and `baseline` in the same commit, from the
++  gate's own printed figures at that commit. The floor stays at most 0.85 x the baseline ratio, so
++  one lucky measurement does not block every later change.
++- A claim that a configuration plays better, for a new default (rule
++  `project.a-tuning-claim-needs-held-start-pairs`), a GA promotion or a live game's start
++  settings, names its value ratio to the strongest rival over several seeds. Wins over a copy of
++  PrismaticAI, points and leaderboard ranks are not such evidence. Start settings for a live game
++  are reviewed against this rule, not gated.
++
++# Failure behaviour
++
++`battle.py fitness` exits 10 when the geometric mean of `value(PrismaticAI) / value(AAAHogEx)` over
++the rival seeds is below `fitness.rival.floor`, or when a rival seed's match did not finish or
++lacks either company. `battle.py check` exits 10 when `fitness.rival` is missing, its lineup does not
++hold both companies, it names fewer than three distinct seeds, or its floor is not in
++(0, 0.85 x baseline ratio]. `tools/gate.sh change` runs both. Without an arena cache the fitness
++check says NOT RUN, and the report says so (rule `project.never-report-unrun-validation-as-pass`).
++
++The check is a tripwire for large regressions: three seeds of six years from 1960 on the battle's
++map with three rivals. It does not certify a configuration for a live game in another year or
++field, and it does not replace a paired experiment (planned issue I0165).
++
++# Verification
++
++`python3 tools/research/ai-battle/battle.py fitness`, `python3 tools/research/ai-battle/battle.py
++check`, and `tools/research/test_ai_battle.py` (`RivalRatio`).
+diff --git a/research/ai-battle/README.md b/research/ai-battle/README.md
+index fa2e115cab..e7cc33f2da 100644
+--- a/research/ai-battle/README.md
++++ b/research/ai-battle/README.md
+@@ -591,6 +591,29 @@ when one is last by final value on its seed. It runs one match per PrismaticAI
+ configuration (default, self-steward, solo-max, planned), in parallel, each against AAAHogEx,
+ LuDiAI AfterFix and AdmiralAI.
+ 
++Not being last is a low bar: PrismaticAI places second in nearly every match, and AAAHogEx won all
++15,065 recorded matches it played ([strategy post-mortem](../strategy-postmortem.md)).
++
++## Judged against the strongest rival
++
++`battle.py fitness` also judges the default PrismaticAI by its company value over AAAHogEx's
++(`fitness.rival` in `battle.json`, rule `project.prismatic-ai-is-judged-against-its-strongest-rival`).
++The first fitness lineup (default PrismaticAI, AAAHogEx, LuDiAI AfterFix, AdmiralAI) plays every
++seed in `fitness.rival.seeds`, the fitness seed and two more. Each run prints
++`rival: seed <s>: PrismaticAI <v> / AAAHogEx <v> = <ratio>` and the geometric mean over the seeds.
++It fails when that mean is below `fitness.rival.floor`, or when a rival seed's match did not finish.
++On the two extra seeds only the ratio is judged; the health checks stay on the fitness seed.
++
++- The floor is at most 0.85 x the baseline ratio measured on master (`fitness.rival.baseline`),
++  and `battle.py check` refuses a floor above that, fewer than three seeds, or a lineup without
++  both companies. Lowering the floor or dropping a seed to make a change pass breaks the rule. A
++  change that lifts the ratio may raise both, from the figures the gate printed at that commit.
++- `BATTLE_FITNESS_JOBS` (or `fitness.jobs`) caps how many game processes the check runs at once.
++  By default it runs every match at once.
++- It is a tripwire for large regressions, not a tuning instrument: three seeds of six years from
++  1960. A tuning claim still needs paired runs (rule `project.a-tuning-claim-needs-held-start-pairs`;
++  planned issue I0165 for pairs against AAAHogEx).
++
+ ## Where we lose: post-mortems, store, throughput
+ 
+ - **Telemetry.** The referee (v3) adds these fields to each company's quarterly line:
+diff --git a/tools/research/ai-battle/battle.json b/tools/research/ai-battle/battle.json
+index 72a07ef7fc..21d71b0745 100644
+--- a/tools/research/ai-battle/battle.json
++++ b/tools/research/ai-battle/battle.json
+@@ -100,6 +100,22 @@
+     "must_run_trains": [
+       "PrismaticAI trainless test"
+     ],
++    "rival": {
++      "contestant": "PrismaticAI",
++      "rival": "AAAHogEx",
++      "lineup": 0,
++      "seeds": [
++        930967890,
++        31337,
++        1383023900
++      ],
++      "floor": 0.0,
++      "baseline": {
++        "ratio": 0.0,
++        "tree": "TBD",
++        "measured": "TBD"
++      }
++    },
+     "lineups": [
+       [
+         {
+diff --git a/tools/research/ai-battle/battle.py b/tools/research/ai-battle/battle.py
+index 0552cb84c7..50793d7d25 100644
+--- a/tools/research/ai-battle/battle.py
++++ b/tools/research/ai-battle/battle.py
+@@ -375,6 +375,39 @@ def config_errors(cfg: dict) -> list[str]:
+     return [f"battle.json tuning: {e} (ADR 0036)" for e in gene_space_errors(t, settings)]
+ 
+ 
++RIVAL_MARGIN = 0.85   # the rival floor sits at most this far under its baseline's ratio
++
++
++def rival_errors(fit: dict) -> list[str]:
++    """`battle.py check`'s view of `fitness.rival` (rule
++    project.prismatic-ai-is-judged-against-its-strongest-rival): it exists, its lineup holds both
++    the contestant and the rival, it names at least three distinct seeds, and its floor lies in
++    (0, RIVAL_MARGIN x the baseline's ratio], so a floor raised on one lucky measurement keeps its
++    margin. Whether a floor was lowered is the rule's and the reviewer's to see, not this check's."""
++    rule = " (rule project.prismatic-ai-is-judged-against-its-strongest-rival)"
++    rival = fit.get("rival")
++    if not rival:
++        return ["battle.json fitness.rival: missing" + rule]
++    errs = []
++    lineups = fit.get("lineups", [])
++    i = rival.get("lineup", 0)
++    keys = [contestant_key(c) for c in lineups[i]] if 0 <= i < len(lineups) else None
++    if keys is None:
++        errs.append(f"lineup {i}: no such fitness lineup")
++    else:
++        for k in (rival.get("contestant", "PrismaticAI"), rival.get("rival")):
++            if k not in keys:
++                errs.append(f"{k}: not in fitness lineup {i}")
++    seeds = rival.get("seeds", [])
++    if len(set(seeds)) < 3 or len(set(seeds)) != len(seeds) or not all(isinstance(s, int) for s in seeds):
++        errs.append(f"seeds {seeds}: need at least three distinct integer seeds")
++    base = rival.get("baseline", {}).get("ratio", 0)
++    floor = rival.get("floor", 0)
++    if not 0 < floor <= RIVAL_MARGIN * base + 5e-4:
++        errs.append(f"floor {floor}: must be above 0 and at most {RIVAL_MARGIN} x the baseline ratio {base}")
++    return [f"battle.json fitness.rival: {e}{rule}" for e in errs]
++
++
+ def resolve_genes(cfg: dict) -> None:
+     """Sets `tuning.space` to the effective gene space and gives a gene without a `start` value
+     info.nut's default. Fails fast on a configuration that `check` refuses."""
+@@ -2520,6 +2553,7 @@ def cmd_check() -> int:
+     latest = latest_record()
+     cfg_raw = json.loads(DEFAULT_CONFIG.read_text())
+     errs += config_errors(cfg_raw)  # every GA gene is a setting of info.nut, within its bounds
++    errs += rival_errors(cfg_raw.get("fitness", {}))  # the gate judges the gap to the strongest rival
+     cfg_never = cfg_raw.get("never_last", [])
+     if latest and latest["leaderboard"]:
+         board = [r for r in latest["leaderboard"] if r["played"]]
+@@ -2649,10 +2683,60 @@ def fitness_verdict(m: dict, fit: dict) -> list[str]:
+     return fails
+ 
+ 
++def fitness_jobs(fit: dict) -> list[tuple[int, list[dict], int]]:
++    """Every match the fitness check plays, as (lineup index, lineup, seed): each lineup once on the
++    fitness seed, then the rival lineup (`fitness.rival.lineup`) once more on each other rival seed."""
++    lineups = [[dict(c, key=contestant_key(c)) for c in lu] for lu in fit["lineups"]]
++    jobs = [(i, lu, fit["seed"]) for i, lu in enumerate(lineups)]
++    rival = fit.get("rival")
++    if rival:
++        i = rival.get("lineup", 0)
++        jobs += [(i, lineups[i], s) for s in rival["seeds"] if s != fit["seed"]]
++    return jobs
++
++
++def fitness_parallel(fit: dict, n_jobs: int) -> int:
++    """How many game processes the fitness check runs at once: BATTLE_FITNESS_JOBS, else
++    `fitness.jobs`, else every match at once; never under 1 or over the number of matches."""
++    want = os.environ.get("BATTLE_FITNESS_JOBS") or fit.get("jobs") or n_jobs
++    return max(1, min(int(want), n_jobs))
++
++
++def rival_check(runs: list[tuple[int, dict]], rival: dict) -> tuple[list[str], list[str]]:
++    """The rival-ratio check (rule project.prismatic-ai-is-judged-against-its-strongest-rival): for
++    each (seed, match) of the rival lineup, the final company value of `contestant` over that of
++    `rival`, and their geometric mean over the seeds against `floor`. Returns the report lines
++    (printed on every run) and the failures. Wins and ranks never enter it: AAAHogEx won all 15,065
++    recorded matches it played, so a rank, or a win over a copy of PrismaticAI, says nothing about
++    the gap (research/strategy-postmortem.md)."""
++    who, vs = rival.get("contestant", "PrismaticAI"), rival["rival"]
++    lines, fails, logs = [], [], []
++    for seed, m in runs:
++        final = {k: (s[-1]["value"] if s else 0) for k, s in m["series"].items()}
++        if m["status"] != "done":
++            fails.append(f"rival: seed {seed}: match {m['status']}, no ratio")
++        elif who not in final or vs not in final:
++            fails.append(f"rival: seed {seed}: {who if who not in final else vs} not in the match")
++        else:
++            r = max(1, final[who]) / max(1, final[vs])
++            logs.append(math.log(r))
++            lines.append(f"rival: seed {seed}: {who} {final[who]:,} / {vs} {final[vs]:,} = {r:.3f}")
++    if logs:
++        geo = math.exp(sum(logs) / len(logs))
++        base = rival.get("baseline", {})
++        lines.append(f"rival: {who}/{vs} geometric mean {geo:.3f} over {len(logs)} seed(s), floor "
++                     f"{rival['floor']:.3f} (baseline {base.get('ratio', '?')} at {base.get('tree', '?')})")
++        if geo < rival["floor"]:
++            fails.append(f"rival: {who}/{vs} geometric mean {geo:.3f} is below the floor "
++                         f"{rival['floor']:.3f}: the change widens the gap to the strongest rival")
++    return lines, fails
++
++
+ def cmd_fitness(cfg: dict) -> int:
+     """A short local match of the working tree's PrismaticAI (not an exported commit: this is the
+     check that runs before a commit) against a reference AI, on a fixed seed. Deterministic: the null
+-    driver runs on ticks, so the same tree and binary give the same verdict."""
++    driver runs on ticks, so the same tree and binary give the same verdict. With `fitness.rival`,
++    the rival lineup also plays the other rival seeds, judged only by `rival_check` there."""
+     fit = cfg["fitness"]
+     arena = cfg["cache"] / "arena"
+     binary = REPO / "build" / "openttd"
+@@ -2682,11 +2766,14 @@ def cmd_fitness(cfg: dict) -> int:
+         (Path(tmp) / "battle.cfg").write_text(battle_cfg_text(mc))
+         t0 = time.time()
+         fails: list[str] = []
+-        # One match per lineup, run in parallel (one single-threaded OpenTTD process each).
+-        lineups = [[dict(c, key=contestant_key(c)) for c in lu] for lu in fit["lineups"]]
+-        procs = []
+-        for i, lineup in enumerate(lineups):
+-            mhome = Path(tmp) / f"m{i}"
++        # One match per job (each lineup on the fitness seed, the rival lineup on the other rival
++        # seeds), one single-threaded OpenTTD process each, at most `fitness_parallel` at once.
++        jobs = fitness_jobs(fit)
++        rival = fit.get("rival")
++        rival_runs: list[tuple[int, dict]] = []
++
++        def play(j: int, lineup: list[dict], seed: int) -> subprocess.CompletedProcess:
++            mhome = Path(tmp) / f"m{j}"
+             mper = mhome / "Documents" / "OpenTTD"
+             (mper / "scripts").mkdir(parents=True)
+             for d in ("baseset", "ai", "game"):
+@@ -2694,13 +2781,18 @@ def cmd_fitness(cfg: dict) -> int:
+             (mhome / ".local" / "share").mkdir(parents=True)
+             os.symlink(mper, mhome / ".local" / "share" / "openttd")
+             (mper / "scripts" / "game_start.scr").write_text(start_script_text(lineup))
+-            procs.append(subprocess.Popen(
++            return subprocess.run(
+                 [str(binary), "-c", "battle.cfg", "-x", "-v", f"null:ticks={match_ticks(fit['years'])}",
+-                 "-s", "null", "-m", "null", "-g", "-G", str(fit["seed"]), "-d", "script=1"],
++                 "-s", "null", "-m", "null", "-g", "-G", str(seed), "-d", "script=1"],
+                 cwd=tmp, env=dict(os.environ, HOME=str(mhome)), stdout=subprocess.PIPE,
+-                stderr=subprocess.STDOUT, text=True))
+-        for i, (lineup, proc) in enumerate(zip(lineups, procs)):
+-            out, _ = proc.communicate(timeout=fit.get("timeout_s", 600))
++                stderr=subprocess.STDOUT, text=True, timeout=fit.get("timeout_s", 600))
++        with concurrent.futures.ThreadPoolExecutor(fitness_parallel(fit, len(jobs))) as pool:
++            done = [pool.submit(play, j, lu, seed) for j, (_, lu, seed) in enumerate(jobs)]
++        for (i, lineup, seed), fut in zip(jobs, done):
++            proc = fut.result()
++            out = proc.stdout
++            # A lineup on the fitness seed prints as [i], the rival lineup on another seed as [i@seed].
++            tag = f"{i}" if seed == fit["seed"] else f"{i}@{seed}"
+             series, errors = parse_log(out)
+             m = {"lineup": lineup, "years": fit["years"], "match_cfg": mc,
+                  "exit_code": proc.returncode,
+@@ -2712,22 +2804,30 @@ def cmd_fitness(cfg: dict) -> int:
+             for c in lineup:
+                 s = m["series"].get(c["key"], [])
+                 peak, final = fleet_peak_final(s)
+-                print(f"fitness[{i}]: {c['key']:26} value {s[-1]['value'] if s else 0:>12,}  vehicles "
++                print(f"fitness[{tag}]: {c['key']:26} value {s[-1]['value'] if s else 0:>12,}  vehicles "
+                       f"peak {peak:>4} final {final:>4}  "
+                       f"{' '.join(anomalies(s, m['errors'].get(c['key'], 0), fit['rules'])) or 'ok'}")
+             for ind, e in sorted(m["shared"].items()):
+                 owners = ", ".join(lineup[o]["key"] if o < len(lineup) else f"company {o}"
+                                    for o in sorted(e["owners"]))
+-                print(f"fitness[{i}]: shared producer {e['name']} (industry {ind}) from {e['first']}: {owners}")
++                print(f"fitness[{tag}]: shared producer {e['name']} (industry {ind}) from {e['first']}: {owners}")
+             for cid, reps in sorted(m["trainless"].items()):
+                 if cid < len(lineup) and reps and lineup[cid]["ai"].startswith("PrismaticAI"):
+-                    print(f"fitness[{i}]: {lineup[cid]['key']:26} rail stations {reps[-1]['rail']:>3}, "
++                    print(f"fitness[{tag}]: {lineup[cid]['key']:26} rail stations {reps[-1]['rail']:>3}, "
+                           f"without a train {reps[-1]['trainless']:>3} ({reps[-1]['date']})")
+-            fails += [f"[{i}] {f}" for f in fitness_verdict(m, fit)]
++            if rival and i == rival.get("lineup", 0) and seed in rival["seeds"]:
++                rival_runs.append((seed, m))
++            if seed == fit["seed"]:
++                fails += [f"[{i}] {f}" for f in fitness_verdict(m, fit)]
++        if rival:
++            lines, bad = rival_check(rival_runs, rival)
++            for line in lines:
++                print(f"fitness: {line}")
++            fails += bad
+     for f in fails:
+         print(f"fitness: FAIL {f}", file=sys.stderr)
+-    print(f"fitness: {'FAIL' if fails else 'PASS'} ({len(lineups)} match(es), {fit['years']} years, "
+-          f"seed {fit['seed']}, {time.time() - t0:.0f} s)")
++    print(f"fitness: {'FAIL' if fails else 'PASS'} ({len(jobs)} match(es), {fit['years']} years, "
++          f"seed {fit['seed']}{' and rival seeds' if rival else ''}, {time.time() - t0:.0f} s)")
+     return 10 if fails else 0
+ 
+ 
+diff --git a/tools/research/test_ai_battle.py b/tools/research/test_ai_battle.py
+index 3f8cfe3d54..0acfe2bf6a 100644
+--- a/tools/research/test_ai_battle.py
++++ b/tools/research/test_ai_battle.py
+@@ -1207,5 +1207,141 @@ class Export(unittest.TestCase):
+         return bool(r.stdout.strip())
+ 
+ 
++def rival_run(seed, values, status="done"):
++    """A rival-lineup match: {key: final value}, as cmd_fitness hands it to rival_check."""
++    return (seed, {"status": status, "series": {k: [{"t": "1966-01", "value": v}] for k, v in values.items()}})
++
++
++RIVAL = {"contestant": "PrismaticAI", "rival": "AAAHogEx", "lineup": 0, "seeds": [1, 2, 3],
++         "floor": 0.34, "baseline": {"ratio": 0.4, "tree": "abc"}}
++
++
++class RivalRatio(unittest.TestCase):
++    """The gate judges PrismaticAI by its value ratio to the strongest rival over several seeds
++    (rule project.prismatic-ai-is-judged-against-its-strongest-rival)."""
++
++    def test_the_geometric_mean_at_or_above_the_floor_passes_and_is_printed(self):
++        lines, fails = battle.rival_check([rival_run(1, {"PrismaticAI": 40, "AAAHogEx": 100}),
++                                           rival_run(2, {"PrismaticAI": 20, "AAAHogEx": 50}),
++                                           rival_run(3, {"PrismaticAI": 0, "AAAHogEx": 0})], dict(RIVAL, floor=0.5))
++        self.assertEqual(fails, [])
++        self.assertIn("rival: seed 1: PrismaticAI 40 / AAAHogEx 100 = 0.400", lines)
++        self.assertIn("rival: seed 3: PrismaticAI 0 / AAAHogEx 0 = 1.000", lines)   # values floor at 1
++        self.assertEqual(lines[-1], "rival: PrismaticAI/AAAHogEx geometric mean 0.543 over 3 seed(s), "
++                                    "floor 0.500 (baseline 0.4 at abc)")
++
++    def test_a_gap_widened_below_the_floor_fails(self):
++        _, fails = battle.rival_check([rival_run(s, {"PrismaticAI": 30, "AAAHogEx": 100}) for s in (1, 2, 3)],
++                                      RIVAL)
++        self.assertEqual(fails, ["rival: PrismaticAI/AAAHogEx geometric mean 0.300 is below the floor 0.340: "
++                                 "the change widens the gap to the strongest rival"])
++
++    def test_an_unfinished_match_or_a_missing_company_fails_and_gives_no_ratio(self):
++        lines, fails = battle.rival_check([rival_run(1, {"PrismaticAI": 40, "AAAHogEx": 100}, "incomplete"),
++                                           rival_run(2, {"PrismaticAI": 40}),
++                                           rival_run(3, {"AAAHogEx": 40})], RIVAL)
++        self.assertEqual(lines, [])
++        self.assertEqual(fails, ["rival: seed 1: match incomplete, no ratio",
++                                 "rival: seed 2: AAAHogEx not in the match",
++                                 "rival: seed 3: PrismaticAI not in the match"])
++
++    def test_the_rival_lineup_plays_every_other_rival_seed_once(self):
++        fit = {"seed": 2, "lineups": [[{"ai": "PrismaticAI"}, {"ai": "AAAHogEx"}], [{"ai": "X"}]],
++               "rival": dict(RIVAL, lineup=0)}
++        self.assertEqual([(i, s) for i, _, s in battle.fitness_jobs(fit)], [(0, 2), (1, 2), (0, 1), (0, 3)])
++        self.assertEqual(battle.fitness_jobs(fit)[2][1][0]["key"], "PrismaticAI")
++        del fit["rival"]
++        self.assertEqual([(i, s) for i, _, s in battle.fitness_jobs(fit)], [(0, 2), (1, 2)])
++
++    def test_parallelism_comes_from_the_environment_then_the_config_and_stays_in_range(self):
++        old = battle.os.environ.pop("BATTLE_FITNESS_JOBS", None)
++        try:
++            self.assertEqual(battle.fitness_parallel({}, 8), 8)
++            self.assertEqual(battle.fitness_parallel({"jobs": 3}, 8), 3)
++            self.assertEqual(battle.fitness_parallel({"jobs": 30}, 8), 8)
++            battle.os.environ["BATTLE_FITNESS_JOBS"] = "2"
++            self.assertEqual(battle.fitness_parallel({"jobs": 3}, 8), 2)
++            battle.os.environ["BATTLE_FITNESS_JOBS"] = "0"
++            self.assertEqual(battle.fitness_parallel({}, 8), 1)
++        finally:
++            battle.os.environ.pop("BATTLE_FITNESS_JOBS", None)
++            if old is not None:
++                battle.os.environ["BATTLE_FITNESS_JOBS"] = old
++
++    def test_the_committed_configuration_carries_a_valid_rival_gate(self):
++        fit = json.loads(battle.DEFAULT_CONFIG.read_text())["fitness"]
++        self.assertEqual(battle.rival_errors(fit), [])
++        self.assertEqual(fit["rival"]["rival"], "AAAHogEx")
++
++    def test_check_refuses_a_missing_or_weakened_rival_gate(self):
++        fit = {"lineups": [[{"ai": "PrismaticAI"}, {"ai": "AAAHogEx"}]], "rival": dict(RIVAL)}
++        self.assertEqual(battle.rival_errors(fit), [])
++        self.assertIn("fitness.rival: missing", battle.rival_errors({})[0])
++        bad = battle.rival_errors(dict(fit, rival=dict(RIVAL, lineup=4)))
++        self.assertIn("lineup 4: no such fitness lineup", bad[0])
++        bad = battle.rival_errors(dict(fit, rival=dict(RIVAL, rival="CivilAI", seeds=[1, 1, 2], floor=0.39)))
++        self.assertEqual(len(bad), 3, bad)
++        self.assertIn("CivilAI: not in fitness lineup 0", bad[0])
++        self.assertIn("seeds [1, 1, 2]: need at least three distinct integer seeds", bad[1])
++        self.assertIn("floor 0.39: must be above 0 and at most 0.85 x the baseline ratio 0.4", bad[2])
++        self.assertIn("floor 0", battle.rival_errors(dict(fit, rival=dict(RIVAL, floor=0)))[0])
++
++    def test_fitness_end_to_end_plays_each_rival_seed_and_fails_below_the_floor(self):
++        """cmd_fitness against a fake binary whose PrismaticAI/AAAHogEx ratio is seed / 10: one
++        match per lineup on the fitness seed, the rival lineup on the two other seeds, one process
++        at a time (BATTLE_FITNESS_JOBS=1)."""
++        with tempfile.TemporaryDirectory() as tmp:
++            tmp = Path(tmp)
++            repo = tmp / "repo"
++            (repo / "build").mkdir(parents=True)
++            (repo / "ai" / "PrismaticAI").mkdir(parents=True)
++            (repo / "referee" / "BattleReferee").mkdir(parents=True)
++            fake = repo / "build" / "openttd"
++            fake.write_text("#!/bin/sh\nseed=0\nwhile [ $# -gt 0 ]; do [ \"$1\" = -G ] && seed=$2; shift; done\n"
++                            "for d in 1960-1 1961-1; do\n"
++                            "echo \"[t] dbg: [script:1] [18] [E] REF Q date=$d cid=0 value=$seed money=5 income=7 "
++                            "perf=9 vehicles=1 stations=2 name=X\"\n"
++                            "echo \"[t] dbg: [script:1] [18] [E] REF Q date=$d cid=1 value=10 money=5 income=7 "
++                            "perf=9 vehicles=1 stations=2 name=Y\"\ndone\n")
++            fake.chmod(0o755)
++            arena = tmp / "cache" / "arena"
++            (arena / "baseset").mkdir(parents=True)
++            (arena / "ai" / "library").mkdir(parents=True)
++            (arena / "ai" / "AAAHogEx.tar").write_bytes(b"")
++            lineup = [{"ai": "PrismaticAI"}, {"ai": "AAAHogEx"}]
++            cfg = {"cache": tmp / "cache", "prismatic": {"path": "ai/PrismaticAI"},
++                   "referee": {"path": "referee/BattleReferee"},
++                   "match": {"years": 1, "start_year": 1960, "landscape": "temperate", "map_x": 8, "map_y": 8},
++                   "fitness": {"years": 1, "seed": 4, "rules": {}, "must_be_healthy": [],
++                               "must_run_trains": ["PrismaticAI"],
++                               "lineups": [lineup, [{"ai": "AAAHogEx"}, {"ai": "PrismaticAI", "label": "P2"}]],
++                               "rival": dict(RIVAL, seeds=[4, 2, 1], floor=0.3)}}
++            old_repo, old_jobs = battle.REPO, battle.os.environ.get("BATTLE_FITNESS_JOBS")
++            battle.REPO = repo
++            battle.os.environ["BATTLE_FITNESS_JOBS"] = "1"
++            out, err = io.StringIO(), io.StringIO()
++            try:
++                with redirect_stdout(out), redirect_stderr(err):
++                    code = battle.cmd_fitness(cfg)
++            finally:
++                battle.REPO = old_repo
++                battle.os.environ.pop("BATTLE_FITNESS_JOBS")
++                if old_jobs is not None:
++                    battle.os.environ["BATTLE_FITNESS_JOBS"] = old_jobs
++        text = out.getvalue()
++        self.assertEqual(code, 10, text + err.getvalue())
++        self.assertIn("fitness[0]: PrismaticAI", text)
++        self.assertIn("fitness[1]: P2", text)
++        self.assertIn("fitness[0@2]: PrismaticAI", text)
++        self.assertIn("fitness[0@1]: PrismaticAI", text)
++        self.assertIn("fitness: rival: seed 4: PrismaticAI 4 / AAAHogEx 10 = 0.400", text)
++        self.assertIn("fitness: rival: PrismaticAI/AAAHogEx geometric mean 0.200 over 3 seed(s), floor 0.300", text)
++        self.assertIn("fitness: FAIL rival: PrismaticAI/AAAHogEx geometric mean 0.200 is below the floor 0.300",
++                      err.getvalue())
++        self.assertIn("fitness: FAIL (4 match(es), 1 years, seed 4 and rival seeds", text)
++        # The other rival seeds are judged by the ratio alone, not by the fitness verdict.
++        self.assertEqual(err.getvalue().count("no_trains"), 1, err.getvalue())
++
++
+ if __name__ == "__main__":
+     unittest.main()
