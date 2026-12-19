@@ -60,8 +60,8 @@ repeats it.
   the tool and its canonical arguments, not only their digest
   (`src/prismatic_mcp/prismatic_mcp_detail.h:204:canonical_args`,
   `src/prismatic_mcp/prismatic_mcp_detail.h:214:ClassifySubmit`; I0023); the approved mutation is
-  posted through the command system (`src/prismatic_mcp/prismatic_mcp_server.cpp:1073:Post`); a
-  company-scoped tool, `src/prismatic_mcp/prismatic_mcp_ai.cpp:354:set_setting`.
+  posted through the command system (`src/prismatic_mcp/prismatic_mcp_server.cpp:1183:Post`); a
+  company-scoped tool, `src/prismatic_mcp/prismatic_mcp_ai.cpp:358:set_setting`.
 - **tested**: the approval state machine case
   `src/tests/test_prismatic_mcp.cpp:1049:TEST_CASE` (submit, approve, execute once, refuse replay,
   changed arguments and another tool), with the other `[prismatic_mcp]` cases of
